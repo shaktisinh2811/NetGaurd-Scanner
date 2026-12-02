@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetGuard Scanner — Network Port & Security Monitor</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='8') }}" />
+</head>
+<body>
+  <!-- Launch / Start Screen -->
+  <section id="welcome-screen" class="welcome-screen" aria-label="Welcome Screen">
+    <div class="welcome-card">
+      <div class="welcome-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="9"></circle>
+          <circle cx="12" cy="12" r="4"></circle>
+          <line x1="12" y1="3" x2="12" y2="12"></line>
+          <line x1="12" y1="12" x2="18.36" y2="18.36"></line>
+        </svg>
+      </div>
+      <span class="badge badge-cyan">Network Security &amp; Port Monitor</span>
+      <h1 class="welcome-title">NetGuard Port Scanner</h1>
+      <p class="welcome-subtitle">
+        Scan authorized IPv4 addresses and hostnames across TCP &amp; UDP, discover local devices,
+        compare scans, monitor schedules, and export executive PDF reports.
+      </p>
+      <div class="welcome-features">
+        <span class="welcome-pill">TCP &amp; UDP + Smart Banners</span>
+        <span class="welcome-pill">Subnet Discovery &amp; Monitor</span>
+        <span class="welcome-pill">Charts · Diff · Executive PDF</span>
+      </div>
+      <button type="button" id="enter-tool-btn" class="btn btn-primary btn-start">
+        Start Scan →
+      </button>
+      <p class="welcome-note">
+        Authorized testing only — scan networks and hosts you own or have permission to test.
+      </p>
+    </div>
+  </section>
+
+  <!-- Passcode Unlock Screen (when enabled in Settings) -->
+  <section id="lock-screen" class="welcome-screen hidden" aria-label="Passcode Lock">
+    <div class="welcome-card">
+      <span class="badge badge-amber">Passcode Protected</span>
+      <h2 class="welcome-title">Unlock NetGuard</h2>
+      <p class="welcome-subtitle">Enter your configured passcode to access the scanner and saved history.</p>
+      <form id="unlock-form" class="stack-form" style="width:100%; max-width:340px;">
+        <input id="unlock-passcode" type="password" placeholder="Enter passcode" required />
+        <button type="submit" class="btn btn-primary">Unlock Tool</button>
+      </form>
+    </div>
+  </section>
+
+  <div id="main-app-shell" class="app-shell hidden">
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="9"></circle>
+            <circle cx="12" cy="12" r="4"></circle>
+            <line x1="12" y1="3" x2="12" y2="12"></line>
+            <line x1="12" y1="12" x2="18.36" y2="18.36"></line>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">NetGuard</div>
+          <div class="brand-sub">Port & Security Monitor</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Primary Navigation">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-dot"></span> Dashboard
+        </button>
+        <button class="nav-item" data-view="scanner">
+          <span class="nav-dot"></span> Port Scanner
+        </button>
+        <button class="nav-item" data-view="results">
+          <span class="nav-dot"></span> Scan Results
+        </button>
+        <button class="nav-item" data-view="history">
+          <span class="nav-dot"></span> History &amp; Compare
+        </button>
+        <button class="nav-item" data-view="monitor">
+          <span class="nav-dot"></span> Discovery &amp; Monitor
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-dot"></span> Settings &amp; Logs
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="policy-pill" id="sidebar-policy-pill">
+          <span class="status-led"></span>
+          <span id="sidebar-policy-text">Local &amp; Private Only</span>
+        </div>
+        <button type="button" id="sidebar-lock-btn" class="btn btn-sm btn-ghost hidden">Lock App</button>
+        <p class="legal-note">
+          Use only on authorized systems and networks you own or have explicit permission to test.
+        </p>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Security Dashboard</h1>
+          <p id="page-subtitle" class="subtitle">Overview of port scanning activity and exposed services</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="theme-switcher" title="Switch interface color theme">
+            <span class="theme-label">Theme</span>
+            <button type="button" class="theme-dot active" data-theme-choice="aurora" title="Cyber Aurora (Cyan & Violet)"></button>
+            <button type="button" class="theme-dot" data-theme-choice="emerald" title="Matrix Emerald"></button>
+            <button type="button" class="theme-dot" data-theme-choice="crimson" title="Crimson Sentinel"></button>
+            <button type="button" class="theme-dot" data-theme-choice="sunset" title="Sunset Neon (Pink & Orange)"></button>
+            <button type="button" class="theme-dot" data-theme-choice="gold" title="Royal Midnight Gold"></button>
+            <button type="button" class="theme-dot" data-theme-choice="arctic" title="Arctic Light"></button>
+          </div>
+          <div id="active-scan-pill" class="active-scan-pill hidden">
+            <span class="pulse-dot"></span>
+            <span id="active-scan-pill-text">Scanning...</span>
+          </div>
+          <button type="button" class="btn btn-secondary" id="top-history-btn">Check History</button>
+          <button class="btn btn-primary" id="top-new-scan-btn">+ New Scan</button>
+        </div>
+      </header>
+
+      <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+      <!-- VIEW 1: DASHBOARD -->
+      <section id="view-dashboard" class="view active">
+        <div class="kpi-grid">
+          <div class="card kpi-card">
+            <div class="kpi-label">Total Scans</div>
+            <div class="kpi-value" id="kpi-total-scans">0</div>
+            <div class="kpi-meta">Saved in local SQLite</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">Open Ports Observed</div>
+            <div class="kpi-value accent-green" id="kpi-total-open">0</div>
+            <div class="kpi-meta">Across recorded scans</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">Total Ports Probed</div>
+            <div class="kpi-value accent-cyan" id="kpi-total-probed">0</div>
+            <div class="kpi-meta">TCP connect checks</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">Last Scan Target</div>
+            <div class="kpi-value small-val" id="kpi-last-target">—</div>
+            <div class="kpi-meta" id="kpi-last-meta">No scans yet</div>
+          </div>
+        </div>
+
+        <div class="dashboard-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2>Quick Authorized Scan</h2>
+              <span class="badge badge-info">Common Ports</span>
+            </div>
+            <p class="muted">Run a rapid TCP check on common service ports (FTP, SSH, HTTP, HTTPS, MySQL, RDP, etc.).</p>
+            <form id="quick-scan-form" class="stack-form">
+              <div class="form-group">
+                <label for="quick-target">Target IPv4 or Hostname</label>
+                <input id="quick-target" type="text" value="127.0.0.1" placeholder="e.g. 127.0.0.1 or localhost" required />
+              </div>
+              <label class="checkbox-row">
+                <input id="quick-auth" type="checkbox" checked />
+                <span>I confirm authorization to scan this target.</span>
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary">Run Quick Scan</button>
+                <button type="button" class="btn btn-ghost" id="goto-custom-scanner">Advanced Options →</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Recent Scans</h2>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm btn-secondary" id="goto-history-btn">Check History</button>
+                <button type="button" class="btn btn-sm btn-danger" id="dashboard-clear-history-btn">Clear History</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Target</th>
+                    <th>Open</th>
+                    <th>Status</th>
+                    <th>Duration</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="dashboard-recent-tbody">
+                  <tr><td colspan="5" class="empty-cell">No scans recorded yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Recent Scans Visual Overview</h2>
+            <span class="badge badge-cyan">Open vs Closed vs Filtered</span>
+          </div>
+          <div id="dashboard-chart" class="chart-area">
+            <p class="muted">Run a scan to visualize open/closed/filtered trends.</p>
+          </div>
+        </div>
+
+
+        <!-- Ping & DNS Diagnostics Toolkit -->
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Ping Reachability Check</h2>
+              <span class="badge badge-cyan">ICMP Latency</span>
+            </div>
+            <form id="diag-ping-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-ping-target" type="text" placeholder="e.g. 127.0.0.1 or 8.8.8.8" required />
+                <button type="submit" id="diag-ping-btn" class="btn btn-primary">Run Ping</button>
+              </div>
+            </form>
+            <div id="diag-ping-result" class="diag-output hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>DNS Record Inspector</h2>
+              <span class="badge badge-info">A · PTR · AAAA · MX · NS · TXT</span>
+            </div>
+            <form id="diag-dns-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-dns-target" type="text" placeholder="e.g. example.com or 8.8.8.8" required />
+                <button type="submit" id="diag-dns-btn" class="btn btn-primary">Lookup DNS</button>
+              </div>
+            </form>
+            <div id="diag-dns-result" class="diag-output hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: SCANNER -->
+      <section id="view-scanner" class="view">
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Configure Port Scan</h2>
+              <span class="badge badge-cyan">TCP / UDP · IPv4</span>
+            </div>
+
+            <form id="scanner-form" class="stack-form">
+              <div class="form-group">
+                <label for="scan-target">Target IP(s) or Hostname(s)</label>
+                <div class="input-with-btn">
+                  <input id="scan-target" type="text" placeholder="Single or comma-separated: 127.0.0.1, 192.168.1.1, or scanme.nmap.org" required />
+                  <button type="button" id="resolve-btn" class="btn btn-secondary">Resolve</button>
+                  <button type="button" id="ip-info-btn" class="btn btn-secondary" title="Inspect ASN, ISP & location">IP Info</button>
+                  <button type="button" id="my-ip-btn" class="btn btn-ghost" title="Detect your own public and LAN IPv4">My Public IP</button>
+                </div>
+                <small class="help-text">Enter 1 target for live monitor, or comma-separated targets (up to 20) for Batch Scan.</small>
+                <div id="resolve-preview" class="resolve-preview hidden"></div>
+                <div id="ip-info-card" class="ip-info-card hidden"></div>
+              </div>
+
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="scan-protocol">Protocol Mode</label>
+                  <select id="scan-protocol">
+                    <option value="TCP">TCP (Connect + Smart Banner)</option>
+                    <option value="UDP">UDP (Datagram Probe)</option>
+                    <option value="BOTH">TCP + UDP (Combined)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="scan-note">Scan Label / Note (optional)</label>
+                  <input id="scan-note" type="text" maxlength="120" placeholder="e.g. Office Router or Prod VPS" />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="scan-ports">Port Range</label>
+                <div class="preset-chips" id="port-presets">
+                  <button type="button" class="chip" data-ports="80">Single (80)</button>
+                  <button type="button" class="chip active" data-ports="21,22,23,25,53,80,110,143,443,445,3306,3389,8080">Common TCP</button>
+                  <button type="button" class="chip" data-ports="53,67,68,69,123,137,161,500,514,1900,5353">Common UDP</button>
+                  <button type="button" class="chip" data-ports="1-1000">1–1000</button>
+                  <button type="button" class="chip" data-ports="1-65535">Full (1–65535)</button>
+                </div>
+                <input id="scan-ports" type="text" value="21,22,23,25,53,80,110,143,443,445,3306,3389,8080" placeholder="e.g. 80 or 1-1000 or 22,80,443" required />
+                <small class="help-text">Supports single port, comma-separated ports, and ranges (1–65535).</small>
+              </div>
+
+              <div class="form-group">
+                <label>Scan Speed Profile</label>
+                <div class="speed-grid" id="speed-selector">
+                  <label class="speed-card">
+                    <input type="radio" name="speed" value="slow" />
+                    <div class="speed-title">Slow</div>
+                    <div class="speed-desc">10 threads · 2.0s timeout</div>
+                  </label>
+                  <label class="speed-card selected">
+                    <input type="radio" name="speed" value="normal" checked />
+                    <div class="speed-title">Normal</div>
+                    <div class="speed-desc">50 threads · 1.0s timeout</div>
+                  </label>
+                  <label class="speed-card">
+                    <input type="radio" name="speed" value="fast" />
+                    <div class="speed-title">Fast</div>
+                    <div class="speed-desc">150 threads · 0.4s timeout</div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="scan-timeout">Custom Timeout (sec, optional)</label>
+                  <input id="scan-timeout" type="number" step="0.1" min="0.1" max="10" placeholder="Profile default" />
+                </div>
+                <div class="form-group">
+                  <label for="scan-workers">Concurrency Override (optional)</label>
+                  <input id="scan-workers" type="number" min="1" max="300" placeholder="Profile default" />
+                </div>
+              </div>
+
+              <label class="checkbox-row auth-box">
+                <input id="scan-auth" type="checkbox" />
+                <span>I confirm this target is authorized for security testing and port scanning.</span>
+              </label>
+
+              <div class="btn-row">
+                <button type="submit" id="start-scan-btn" class="btn btn-primary">Start Scan</button>
+                <button type="button" id="stop-scan-btn" class="btn btn-danger" disabled>Stop Scan</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Live Scan Progress -->
+          <div class="card">
+            <div class="card-header">
+              <h2>Live Scan Monitor</h2>
+              <span class="badge badge-muted" id="live-status-badge">Idle</span>
+            </div>
+
+            <div class="progress-block">
+              <div class="progress-top">
+                <span id="progress-label">Waiting to start scan...</span>
+                <span id="progress-pct">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="progress-bar" style="width: 0%"></div>
+              </div>
+              <div class="progress-meta">
+                <span id="progress-counts">0 / 0 ports scanned</span>
+                <span id="progress-elapsed">0.00s elapsed</span>
+              </div>
+            </div>
+
+            <div class="mini-stats">
+              <div class="mini-stat open">
+                <span class="mini-num" id="live-open-count">0</span>
+                <span>Open</span>
+              </div>
+              <div class="mini-stat closed">
+                <span class="mini-num" id="live-closed-count">0</span>
+                <span>Closed</span>
+              </div>
+              <div class="mini-stat filtered">
+                <span class="mini-num" id="live-filtered-count">0</span>
+                <span>Filtered</span>
+              </div>
+            </div>
+
+            <div class="live-feed-header">
+              <h3>Live Open Ports Discovered</h3>
+              <button type="button" id="open-full-results-btn" class="btn btn-sm btn-secondary hidden">Open Full Results →</button>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Port</th>
+                    <th>Service</th>
+                    <th>RTT</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody id="live-open-tbody">
+                  <tr><td colspan="4" class="empty-cell">Open ports will appear here as they are detected.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+
+        <!-- Ping & DNS Diagnostics Toolkit -->
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Ping Reachability Check</h2>
+              <span class="badge badge-cyan">ICMP Latency</span>
+            </div>
+            <form id="diag-ping-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-ping-target" type="text" placeholder="e.g. 127.0.0.1 or 8.8.8.8" required />
+                <button type="submit" id="diag-ping-btn" class="btn btn-primary">Run Ping</button>
+              </div>
+            </form>
+            <div id="diag-ping-result" class="diag-output hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>DNS Record Inspector</h2>
+              <span class="badge badge-info">A · PTR · AAAA · MX · NS · TXT</span>
+            </div>
+            <form id="diag-dns-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-dns-target" type="text" placeholder="e.g. example.com or 8.8.8.8" required />
+                <button type="submit" id="diag-dns-btn" class="btn btn-primary">Lookup DNS</button>
+              </div>
+            </form>
+            <div id="diag-dns-result" class="diag-output hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: SCAN RESULTS -->
+      <section id="view-results" class="view">
+        <div id="results-empty-state" class="card empty-state-card">
+          <h2>No Scan Selected</h2>
+          <p class="muted">Run a new scan or select a past scan from History to inspect detailed port tables and security observations.</p>
+          <button class="btn btn-primary" id="empty-goto-scanner">Go to Port Scanner</button>
+        </div>
+
+        <div id="results-content" class="hidden">
+          <div class="card results-header-card">
+            <div class="results-title-row">
+              <div>
+                <h2 id="res-target-title">Target</h2>
+                <p class="muted" id="res-meta-line">—</p>
+                <div class="note-editor-row">
+                  <input id="res-note-input" type="text" maxlength="160" placeholder="Add a label/note (e.g. Home Router)..." />
+                  <button type="button" id="res-save-note-btn" class="btn btn-sm btn-secondary">Save Note</button>
+                </div>
+              </div>
+              <div class="export-bar">
+                <button type="button" id="res-rescan-btn" class="btn btn-sm btn-secondary">↻ Re-Scan</button>
+                <span class="export-label">Export:</span>
+                <button class="btn btn-sm btn-secondary" data-export="csv">CSV</button>
+                <button class="btn btn-sm btn-secondary" data-export="txt">TXT</button>
+                <button class="btn btn-sm btn-secondary" data-export="json">JSON</button>
+                <button class="btn btn-sm btn-primary" data-export="pdf">PDF</button>
+              </div>
+            </div>
+
+            <div class="results-kpi-strip">
+              <div class="strip-item">
+                <span class="strip-label">Scanned</span>
+                <strong id="res-total-scanned">0</strong>
+              </div>
+              <div class="strip-item">
+                <span class="strip-label">Open</span>
+                <strong class="accent-green" id="res-open-count">0</strong>
+              </div>
+              <div class="strip-item">
+                <span class="strip-label">Closed</span>
+                <strong class="accent-red" id="res-closed-count">0</strong>
+              </div>
+              <div class="strip-item">
+                <span class="strip-label">Filtered</span>
+                <strong class="accent-amber" id="res-filtered-count">0</strong>
+              </div>
+              <div class="strip-item">
+                <span class="strip-label">Duration</span>
+                <strong class="accent-cyan" id="res-duration">0s</strong>
+              </div>
+              <div class="strip-item">
+                <span class="strip-label">Status</span>
+                <strong id="res-status">—</strong>
+              </div>
+              <div class="strip-item">
+                <span class="strip-label">Hygiene Score</span>
+                <strong id="res-exposure-score">—</strong>
+              </div>
+            </div>
+            <div id="res-ip-meta" class="muted" style="margin-top:10px;"></div>
+          </div>
+
+          <!-- Visual Analytics -->
+          <div class="scanner-layout">
+            <div class="card">
+              <div class="card-header">
+                <h2>Port Status Distribution</h2>
+                <span class="badge badge-cyan">Visual Summary</span>
+              </div>
+              <div id="results-donut-chart" class="chart-area"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h2>Open Port Response Latency</h2>
+                <span class="badge badge-green">RTT (ms)</span>
+              </div>
+              <div id="results-latency-chart" class="chart-area"></div>
+            </div>
+          </div>
+
+          <!-- Security Insights -->
+          <div class="card">
+            <div class="card-header">
+              <h2>Security Insights & Recommendations</h2>
+              <span class="badge badge-info">Informational</span>
+            </div>
+            <div id="res-insights-list" class="insights-grid"></div>
+          </div>
+
+          <!-- Port Tables -->
+          <div class="card">
+            <div class="results-toolbar">
+              <div class="tab-bar" id="results-tabs">
+                <button class="tab-btn active" data-tab="Open">Open Ports (<span id="tab-count-open">0</span>)</button>
+                <button class="tab-btn" data-tab="Closed">Closed Ports (<span id="tab-count-closed">0</span>)</button>
+                <button class="tab-btn" data-tab="Filtered">Filtered Ports (<span id="tab-count-filtered">0</span>)</button>
+                <button class="tab-btn" data-tab="All">All Ports (<span id="tab-count-all">0</span>)</button>
+              </div>
+              <input id="results-search" type="search" class="search-input" placeholder="Filter by port, service, or info..." />
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Port</th>
+                    <th>Protocol</th>
+                    <th>Status</th>
+                    <th>Service</th>
+                    <th>Response Time</th>
+                    <th>Additional Information</th>
+                  </tr>
+                </thead>
+                <tbody id="results-ports-tbody"></tbody>
+              </table>
+            </div>
+            <div id="results-truncation-note" class="truncation-note hidden"></div>
+          </div>
+        </div>
+
+
+        <!-- Ping & DNS Diagnostics Toolkit -->
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Ping Reachability Check</h2>
+              <span class="badge badge-cyan">ICMP Latency</span>
+            </div>
+            <form id="diag-ping-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-ping-target" type="text" placeholder="e.g. 127.0.0.1 or 8.8.8.8" required />
+                <button type="submit" id="diag-ping-btn" class="btn btn-primary">Run Ping</button>
+              </div>
+            </form>
+            <div id="diag-ping-result" class="diag-output hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>DNS Record Inspector</h2>
+              <span class="badge badge-info">A · PTR · AAAA · MX · NS · TXT</span>
+            </div>
+            <form id="diag-dns-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-dns-target" type="text" placeholder="e.g. example.com or 8.8.8.8" required />
+                <button type="submit" id="diag-dns-btn" class="btn btn-primary">Lookup DNS</button>
+              </div>
+            </form>
+            <div id="diag-dns-result" class="diag-output hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: SCAN HISTORY & COMPARE -->
+      <section id="view-history" class="view">
+        <div class="card">
+          <div class="card-header">
+            <h2>Compare Two Scans (Diff View)</h2>
+            <span class="badge badge-cyan">Port Change Tracker</span>
+          </div>
+          <div class="compare-controls">
+            <div class="form-group">
+              <label for="compare-base">Baseline Scan (Older)</label>
+              <select id="compare-base"></select>
+            </div>
+            <div class="form-group">
+              <label for="compare-target">Target Scan (Newer)</label>
+              <select id="compare-target"></select>
+            </div>
+            <button type="button" id="run-compare-btn" class="btn btn-primary">Compare Scans</button>
+          </div>
+          <div id="compare-results" class="compare-results hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Saved Scan History</h2>
+            <div class="btn-row">
+              <input id="history-search" type="search" class="search-input" placeholder="Search IP, hostname, or note..." />
+              <button type="button" id="refresh-history-btn" class="btn btn-sm btn-secondary">Check History</button>
+              <button type="button" id="clear-history-btn" class="btn btn-sm btn-danger">Clear History</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Date & Time (Local)</th>
+                  <th>Target &amp; Note</th>
+                  <th>Ports / Proto</th>
+                  <th>Speed</th>
+                  <th>Open / Closed / Filtered</th>
+                  <th>Duration</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <tr><td colspan="8" class="empty-cell">Loading scan history...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+
+        <!-- Ping & DNS Diagnostics Toolkit -->
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Ping Reachability Check</h2>
+              <span class="badge badge-cyan">ICMP Latency</span>
+            </div>
+            <form id="diag-ping-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-ping-target" type="text" placeholder="e.g. 127.0.0.1 or 8.8.8.8" required />
+                <button type="submit" id="diag-ping-btn" class="btn btn-primary">Run Ping</button>
+              </div>
+            </form>
+            <div id="diag-ping-result" class="diag-output hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>DNS Record Inspector</h2>
+              <span class="badge badge-info">A · PTR · AAAA · MX · NS · TXT</span>
+            </div>
+            <form id="diag-dns-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-dns-target" type="text" placeholder="e.g. example.com or 8.8.8.8" required />
+                <button type="submit" id="diag-dns-btn" class="btn btn-primary">Lookup DNS</button>
+              </div>
+            </form>
+            <div id="diag-dns-result" class="diag-output hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: DISCOVERY & SCHEDULED MONITOR -->
+      <section id="view-monitor" class="view">
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Local Subnet Host Discovery</h2>
+              <span class="badge badge-cyan">LAN Sweep (/24 max)</span>
+            </div>
+            <p class="muted">Find active devices on your local network and click any discovered host to scan its ports.</p>
+            <form id="discover-form" class="stack-form" style="margin-top:12px;">
+              <div class="form-group">
+                <label for="discover-subnet">Private IPv4 Subnet (CIDR)</label>
+                <div class="input-with-btn">
+                  <input id="discover-subnet" type="text" placeholder="e.g. 192.168.1.0/24 (auto-detects if blank)" />
+                  <button type="submit" id="discover-btn" class="btn btn-primary">Discover Hosts</button>
+                </div>
+              </div>
+            </form>
+            <div id="discover-summary" class="muted" style="margin:10px 0;"></div>
+            <div class="btn-row" style="margin-bottom:8px;">
+              <button type="button" id="discover-batch-btn" class="btn btn-sm btn-secondary hidden">Scan Selected Hosts (Batch)</button>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th><input type="checkbox" id="discover-select-all" title="Select all" /></th>
+                    <th>IP Address</th>
+                    <th>Hostname</th>
+                    <th>Detected Ports</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="discover-tbody">
+                  <tr><td colspan="5" class="empty-cell">Run discovery to list online hosts on your subnet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Scheduled Port Monitoring</h2>
+              <span class="badge badge-info">Auto Alerts</span>
+            </div>
+            <form id="schedule-form" class="stack-form">
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="sched-target">Authorized Target</label>
+                  <input id="sched-target" type="text" placeholder="e.g. 127.0.0.1" required />
+                </div>
+                <div class="form-group">
+                  <label for="sched-ports">Ports</label>
+                  <input id="sched-ports" type="text" value="22,80,443,3306,3389" required />
+                </div>
+              </div>
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="sched-protocol">Protocol</label>
+                  <select id="sched-protocol">
+                    <option value="TCP">TCP</option>
+                    <option value="UDP">UDP</option>
+                    <option value="BOTH">TCP + UDP</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="sched-interval">Interval (minutes)</label>
+                  <input id="sched-interval" type="number" min="1" max="10080" value="60" required />
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary">+ Add Monitoring Schedule</button>
+            </form>
+
+            <div class="table-wrap compact-table" style="margin-top:16px;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Target</th>
+                    <th>Every</th>
+                    <th>Last Open</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="schedules-tbody">
+                  <tr><td colspan="5" class="empty-cell">No monitoring schedules created yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+
+        <!-- Ping & DNS Diagnostics Toolkit -->
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Ping Reachability Check</h2>
+              <span class="badge badge-cyan">ICMP Latency</span>
+            </div>
+            <form id="diag-ping-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-ping-target" type="text" placeholder="e.g. 127.0.0.1 or 8.8.8.8" required />
+                <button type="submit" id="diag-ping-btn" class="btn btn-primary">Run Ping</button>
+              </div>
+            </form>
+            <div id="diag-ping-result" class="diag-output hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>DNS Record Inspector</h2>
+              <span class="badge badge-info">A · PTR · AAAA · MX · NS · TXT</span>
+            </div>
+            <form id="diag-dns-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-dns-target" type="text" placeholder="e.g. example.com or 8.8.8.8" required />
+                <button type="submit" id="diag-dns-btn" class="btn btn-primary">Lookup DNS</button>
+              </div>
+            </form>
+            <div id="diag-dns-result" class="diag-output hidden"></div>
+          </div>
+        </div>
+
+        <!-- Ping & DNS Diagnostics Toolkit -->
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Ping Reachability Check</h2>
+              <span class="badge badge-cyan">ICMP Latency</span>
+            </div>
+            <form id="diag-ping-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-ping-target" type="text" placeholder="e.g. 127.0.0.1 or 8.8.8.8" required />
+                <button type="submit" id="diag-ping-btn" class="btn btn-primary">Run Ping</button>
+              </div>
+            </form>
+            <div id="diag-ping-result" class="diag-output hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>DNS Record Inspector</h2>
+              <span class="badge badge-info">A · PTR · AAAA · MX · NS · TXT</span>
+            </div>
+            <form id="diag-dns-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-dns-target" type="text" placeholder="e.g. example.com or 8.8.8.8" required />
+                <button type="submit" id="diag-dns-btn" class="btn btn-primary">Lookup DNS</button>
+              </div>
+            </form>
+            <div id="diag-dns-result" class="diag-output hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: SETTINGS & LOGS -->
+      <section id="view-settings" class="view">
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Scanner Preferences & Safety Policy</h2>
+            </div>
+            <form id="settings-form" class="stack-form">
+              <div class="form-group">
+                <label for="set-timeout">Default Socket Timeout (seconds)</label>
+                <input id="set-timeout" type="number" step="0.1" min="0.1" max="10" required />
+              </div>
+              <div class="form-group">
+                <label for="set-workers">Maximum Concurrent Connections (1–300)</label>
+                <input id="set-workers" type="number" min="1" max="300" required />
+              </div>
+              <div class="form-group">
+                <label for="set-port-range">Default Port Range</label>
+                <input id="set-port-range" type="text" required />
+              </div>
+              <div class="form-group">
+                <label for="set-export-fmt">Preferred Export Format</label>
+                <select id="set-export-fmt">
+                  <option value="csv">CSV</option>
+                  <option value="txt">TXT</option>
+                  <option value="json">JSON</option>
+                  <option value="pdf">PDF</option>
+                </select>
+              </div>
+              <label class="checkbox-row auth-box">
+                <input id="set-restrict-private" type="checkbox" />
+                <span>
+                  <strong>Restrict scans to Localhost &amp; Private Networks only</strong><br />
+                  <small class="muted">Recommended safety guard. Uncheck only when scanning explicitly authorized external targets.</small>
+                </span>
+              </label>
+              <div class="auth-box stack-form">
+                <label class="checkbox-row">
+                  <input id="set-auth-enabled" type="checkbox" />
+                  <span>
+                    <strong>Enable Passcode Lock</strong><br />
+                    <small class="muted">Require a passcode before anyone can access the scanner or saved reports.</small>
+                  </span>
+                </label>
+                <div class="form-group">
+                  <label for="set-passcode">New / Update Passcode (min 4 chars)</label>
+                  <input id="set-passcode" type="password" placeholder="Leave blank to keep existing passcode" />
+                </div>
+              </div>
+              <div class="auth-box stack-form">
+                <div class="form-group">
+                  <label for="set-webhook-url">Monitor Alert Webhook URL (Discord / Slack / HTTP, optional)</label>
+                  <input id="set-webhook-url" type="text" placeholder="https://hooks.slack.com/services/..." />
+                </div>
+                <label class="checkbox-row">
+                  <input id="set-sound-alerts" type="checkbox" />
+                  <span>
+                    <strong>Play Sound Chime on Scan Complete &amp; Monitor Alerts</strong>
+                  </span>
+                </label>
+                <button type="button" id="enable-browser-notif-btn" class="btn btn-sm btn-ghost">Enable Browser Desktop Alerts</button>
+              </div>
+              <button type="submit" class="btn btn-primary">Save Settings</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Activity &amp; Audit Logs</h2>
+              <button type="button" id="refresh-logs-btn" class="btn btn-sm btn-ghost">Refresh</button>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Level</th>
+                    <th>Action</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody id="logs-tbody">
+                  <tr><td colspan="4" class="empty-cell">No logs recorded yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+
+        <!-- Ping & DNS Diagnostics Toolkit -->
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Ping Reachability Check</h2>
+              <span class="badge badge-cyan">ICMP Latency</span>
+            </div>
+            <form id="diag-ping-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-ping-target" type="text" placeholder="e.g. 127.0.0.1 or 8.8.8.8" required />
+                <button type="submit" id="diag-ping-btn" class="btn btn-primary">Run Ping</button>
+              </div>
+            </form>
+            <div id="diag-ping-result" class="diag-output hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>DNS Record Inspector</h2>
+              <span class="badge badge-info">A · PTR · AAAA · MX · NS · TXT</span>
+            </div>
+            <form id="diag-dns-form" class="stack-form">
+              <div class="input-with-btn">
+                <input id="diag-dns-target" type="text" placeholder="e.g. example.com or 8.8.8.8" required />
+                <button type="submit" id="diag-dns-btn" class="btn btn-primary">Lookup DNS</button>
+              </div>
+            </form>
+            <div id="diag-dns-result" class="diag-output hidden"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/app.js', v='8') }}"></script>
+</body>
+</html>
