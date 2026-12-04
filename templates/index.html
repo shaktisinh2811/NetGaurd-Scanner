@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='8') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='11') }}" />
 </head>
 <body>
   <!-- Launch / Start Screen -->
@@ -38,6 +38,196 @@
     </div>
   </section>
 
+  <!-- Account Authentication Screen (Create Account on First Visit / Sign In) -->
+  <section id="auth-screen" class="welcome-screen hidden" aria-label="Account Authentication">
+    <div class="welcome-card auth-card">
+      <div class="welcome-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="9"></circle>
+          <circle cx="12" cy="12" r="4"></circle>
+          <line x1="12" y1="3" x2="12" y2="12"></line>
+          <line x1="12" y1="12" x2="18.36" y2="18.36"></line>
+        </svg>
+      </div>
+      <span id="auth-badge" class="badge badge-cyan">Account Sign In</span>
+      <h2 id="auth-title" class="welcome-title">Sign In to NetGuard</h2>
+      <p id="auth-subtitle" class="welcome-subtitle">Enter your email and password to access the port scanner.</p>
+
+      <div id="auth-caps-warning" class="auth-alert auth-alert-warn hidden" role="status">
+        Caps Lock is ON — passwords are case-sensitive.
+      </div>
+      <div id="auth-lockout-banner" class="auth-alert auth-alert-danger hidden" role="alert"></div>
+
+      <!-- Sign In Form -->
+      <form id="login-form" class="stack-form auth-form">
+        <div class="form-group">
+          <label for="login-email">Email Address</label>
+          <input id="login-email" type="email" placeholder="you@example.com" autocomplete="email" required />
+        </div>
+        <div class="form-group">
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" placeholder="Enter your password" autocomplete="current-password" required />
+        </div>
+        <div class="auth-options-row">
+          <label class="checkbox-row">
+            <input id="login-remember" type="checkbox" />
+            <span>Remember me</span>
+          </label>
+          <button type="button" id="show-forgot-btn" class="link-btn">Forgot password?</button>
+        </div>
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-start">Login →</button>
+        <button type="button" id="show-register-btn" class="btn btn-ghost auth-switch-btn">
+          First time here? Create an account
+        </button>
+      </form>
+
+      <!-- Create Account Form -->
+      <form id="register-form" class="stack-form auth-form hidden">
+        <div class="two-col">
+          <div class="form-group">
+            <label for="reg-first-name">First Name</label>
+            <input id="reg-first-name" type="text" placeholder="e.g. Rahul" required />
+          </div>
+          <div class="form-group">
+            <label for="reg-last-name">Last Name</label>
+            <input id="reg-last-name" type="text" placeholder="e.g. Sharma" required />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="reg-email">Email Address</label>
+          <input id="reg-email" type="email" placeholder="you@example.com" autocomplete="email" required />
+        </div>
+        <div class="form-group">
+          <label for="reg-password">Password (min 6 characters)</label>
+          <input id="reg-password" type="password" minlength="6" placeholder="Create a strong password" autocomplete="new-password" required />
+          <div id="reg-pw-strength" class="pw-strength hidden">
+            <div class="pw-strength-track"><div id="reg-pw-bar" class="pw-strength-bar"></div></div>
+            <span id="reg-pw-label" class="pw-strength-label"></span>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="reg-confirm-password">Confirm Password</label>
+          <input id="reg-confirm-password" type="password" minlength="6" placeholder="Re-enter your password" autocomplete="new-password" required />
+          <small id="reg-match-hint" class="pw-match-hint hidden"></small>
+        </div>
+        <div class="two-col">
+          <div class="form-group">
+            <label for="reg-sec-question">Security Question (for recovery)</label>
+            <select id="reg-sec-question" required>
+              <option value="What was your first school's name?">First school's name?</option>
+              <option value="What is your favorite city?">Favorite city?</option>
+              <option value="What was your childhood nickname?">Childhood nickname?</option>
+              <option value="What is your favorite pet's name?">Favorite pet's name?</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="reg-sec-answer">Security Answer</label>
+            <input id="reg-sec-answer" type="text" minlength="2" placeholder="Your secret answer" required />
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-start">Create Account →</button>
+        <button type="button" id="show-login-btn" class="btn btn-ghost auth-switch-btn">
+          Already have an account? Sign In
+        </button>
+      </form>
+
+      <!-- Forgot Password / Recovery Form -->
+      <form id="forgot-form" class="stack-form auth-form hidden">
+        <div class="form-group">
+          <label for="forgot-email">Registered Email Address</label>
+          <div class="inline-action-row">
+            <input id="forgot-email" type="email" placeholder="you@example.com" required />
+            <button type="button" id="forgot-find-btn" class="btn btn-sm btn-secondary">Verify</button>
+          </div>
+        </div>
+        <div id="forgot-step-reset" class="stack-form hidden">
+          <div class="auth-question-box">
+            <span class="muted">Security Question:</span>
+            <strong id="forgot-question-text">—</strong>
+          </div>
+          <div class="form-group">
+            <label for="forgot-answer">Your Security Answer</label>
+            <input id="forgot-answer" type="text" placeholder="Enter your secret answer" />
+          </div>
+          <div class="form-group">
+            <label for="forgot-new-password">New Password (min 6 characters)</label>
+            <input id="forgot-new-password" type="password" minlength="6" placeholder="Create a new password" />
+            <div id="forgot-pw-strength" class="pw-strength hidden">
+              <div class="pw-strength-track"><div id="forgot-pw-bar" class="pw-strength-bar"></div></div>
+              <span id="forgot-pw-label" class="pw-strength-label"></span>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="forgot-confirm-password">Confirm New Password</label>
+            <input id="forgot-confirm-password" type="password" minlength="6" placeholder="Re-enter new password" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-start">Reset Password →</button>
+        </div>
+        <button type="button" id="forgot-back-btn" class="btn btn-ghost auth-switch-btn">
+          ← Back to Sign In
+        </button>
+      </form>
+
+      <div style="width:100%; border-top:1px solid var(--border); padding-top:10px; margin-top:4px;">
+        <button type="button" id="open-admin-auth-btn" class="btn btn-sm btn-ghost auth-switch-btn">
+          Super Admin Access (Owner Only) →
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Super Admin Login / One-Time Setup Screen -->
+  <section id="admin-auth-screen" class="welcome-screen hidden" aria-label="Super Admin Access">
+    <div class="welcome-card auth-card">
+      <span id="admin-auth-badge" class="badge badge-amber">Owner Only</span>
+      <h2 id="admin-auth-title" class="welcome-title">Super Admin Login</h2>
+      <p id="admin-auth-subtitle" class="welcome-subtitle">
+        Sign in with your Super Admin username and password to view tool visitors and registered accounts.
+      </p>
+
+      <div id="admin-caps-warning" class="auth-alert auth-alert-warn hidden" role="status">
+        Caps Lock is ON — passwords are case-sensitive.
+      </div>
+      <div id="admin-lockout-banner" class="auth-alert auth-alert-danger hidden" role="alert"></div>
+
+      <form id="admin-login-form" class="stack-form auth-form">
+        <div class="form-group">
+          <label for="admin-login-user">Super Admin Username</label>
+          <input id="admin-login-user" type="text" placeholder="Enter Super Admin username" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="admin-login-pass">Super Admin Password</label>
+          <input id="admin-login-pass" type="password" placeholder="Enter Super Admin password" autocomplete="current-password" required />
+        </div>
+        <label class="checkbox-row">
+          <input id="admin-login-remember" type="checkbox" />
+          <span>Keep Super Admin signed in (14 days)</span>
+        </label>
+        <button type="submit" id="admin-login-submit-btn" class="btn btn-primary btn-start">Open Super Admin Panel →</button>
+      </form>
+
+      <form id="admin-setup-form" class="stack-form auth-form hidden">
+        <div class="form-group">
+          <label for="admin-setup-user">Create Super Admin Username (3–40 chars)</label>
+          <input id="admin-setup-user" type="text" minlength="3" maxlength="40" placeholder="e.g. owner_admin" required />
+        </div>
+        <div class="form-group">
+          <label for="admin-setup-pass">Create Super Admin Password (min 6 chars)</label>
+          <input id="admin-setup-pass" type="password" minlength="6" placeholder="Strong owner password" required />
+        </div>
+        <div class="form-group">
+          <label for="admin-setup-confirm">Confirm Password</label>
+          <input id="admin-setup-confirm" type="password" minlength="6" placeholder="Re-enter password" required />
+        </div>
+        <button type="submit" class="btn btn-primary btn-start">Save Super Admin →</button>
+      </form>
+
+      <button type="button" id="back-to-user-auth-btn" class="btn btn-ghost auth-switch-btn">
+        ← Back to User Login
+      </button>
+    </div>
+  </section>
+
   <!-- Passcode Unlock Screen (when enabled in Settings) -->
   <section id="lock-screen" class="welcome-screen hidden" aria-label="Passcode Lock">
     <div class="welcome-card">
@@ -50,6 +240,8 @@
       </form>
     </div>
   </section>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <div id="main-app-shell" class="app-shell hidden">
     <!-- Sidebar Navigation -->
@@ -88,9 +280,19 @@
         <button class="nav-item" data-view="settings">
           <span class="nav-dot"></span> Settings &amp; Logs
         </button>
+        <button class="nav-item hidden" id="nav-admin-btn" data-view="admin">
+          <span class="nav-dot"></span> Super Admin
+        </button>
       </nav>
 
       <div class="sidebar-footer">
+        <div id="sidebar-user-box" class="user-profile-box hidden">
+          <div>
+            <div id="sidebar-user-name" class="user-profile-name">User</div>
+            <div id="sidebar-user-email" class="user-profile-email">—</div>
+          </div>
+          <button type="button" id="sidebar-logout-btn" class="btn btn-sm btn-danger">Logout</button>
+        </div>
         <div class="policy-pill" id="sidebar-policy-pill">
           <span class="status-led"></span>
           <span id="sidebar-policy-text">Local &amp; Private Only</span>
@@ -127,8 +329,6 @@
           <button class="btn btn-primary" id="top-new-scan-btn">+ New Scan</button>
         </div>
       </header>
-
-      <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
       <!-- VIEW 1: DASHBOARD -->
       <section id="view-dashboard" class="view active">
@@ -669,6 +869,63 @@
 
       <!-- VIEW 5: SETTINGS & LOGS -->
       <section id="view-settings" class="view">
+        <div id="user-profile-card" class="card hidden" style="margin-bottom: 18px;">
+          <div class="card-header">
+            <h2>My Account Profile &amp; Security</h2>
+            <span class="badge badge-cyan" id="profile-email-badge">—</span>
+          </div>
+          <div class="two-col" style="gap: 20px; align-items: start;">
+            <form id="profile-form" class="stack-form">
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="profile-first-name">First Name</label>
+                  <input id="profile-first-name" type="text" required />
+                </div>
+                <div class="form-group">
+                  <label for="profile-last-name">Last Name</label>
+                  <input id="profile-last-name" type="text" required />
+                </div>
+              </div>
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="profile-sec-question">Recovery Security Question</label>
+                  <select id="profile-sec-question">
+                    <option value="What was your first school's name?">First school's name?</option>
+                    <option value="What is your favorite city?">Favorite city?</option>
+                    <option value="What was your childhood nickname?">Childhood nickname?</option>
+                    <option value="What is your favorite pet's name?">Favorite pet's name?</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="profile-sec-answer">Update Security Answer (optional)</label>
+                  <input id="profile-sec-answer" type="text" placeholder="Leave blank to keep existing" />
+                </div>
+              </div>
+              <button type="submit" class="btn btn-secondary">Update Profile</button>
+            </form>
+
+            <form id="profile-password-form" class="stack-form">
+              <div class="form-group">
+                <label for="profile-cur-pass">Current Password</label>
+                <input id="profile-cur-pass" type="password" required />
+              </div>
+              <div class="form-group">
+                <label for="profile-new-pass">New Password (min 6 chars)</label>
+                <input id="profile-new-pass" type="password" minlength="6" required />
+                <div id="profile-pw-strength" class="pw-strength hidden">
+                  <div class="pw-strength-track"><div id="profile-pw-bar" class="pw-strength-bar"></div></div>
+                  <span id="profile-pw-label" class="pw-strength-label"></span>
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="profile-confirm-pass">Confirm New Password</label>
+                <input id="profile-confirm-pass" type="password" minlength="6" required />
+              </div>
+              <button type="submit" class="btn btn-primary">Change Password</button>
+            </form>
+          </div>
+        </div>
+
         <div class="scanner-layout">
           <div class="card">
             <div class="card-header">
@@ -756,9 +1013,135 @@
           </div>
         </div>
       </section>
+
+      <!-- VIEW 7: SUPER ADMIN PANEL (OWNER ONLY) -->
+      <section id="view-admin" class="view">
+        <div class="kpi-grid">
+          <div class="card kpi-card">
+            <div class="kpi-label">Registered Users</div>
+            <div class="kpi-value accent-cyan" id="admin-kpi-users">0</div>
+            <div class="kpi-meta">Created accounts</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">Total Tool Visits</div>
+            <div class="kpi-value" id="admin-kpi-visits">0</div>
+            <div class="kpi-meta">Page visits recorded</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">User Logins</div>
+            <div class="kpi-value accent-green" id="admin-kpi-logins">0</div>
+            <div class="kpi-meta">Successful sign-ins</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">Total Scans</div>
+            <div class="kpi-value accent-amber" id="admin-kpi-scans">0</div>
+            <div class="kpi-meta">All recorded scans</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Registered User Accounts</h2>
+            <button type="button" id="refresh-admin-btn" class="btn btn-sm btn-secondary">Refresh Data</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Full Name</th>
+                  <th>Email Address</th>
+                  <th>Created At</th>
+                  <th>Last Login</th>
+                  <th>Logins</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="admin-users-tbody">
+                <tr><td colspan="7" class="empty-cell">No registered users yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="scanner-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>Visitor &amp; Access Tracking Log</h2>
+              <span class="badge badge-cyan">Live Audit</span>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Event</th>
+                    <th>Visitor IP</th>
+                    <th>User / Email</th>
+                    <th>Browser &amp; Details</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-visits-tbody">
+                  <tr><td colspan="5" class="empty-cell">No visitor records yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Update Super Admin Credentials</h2>
+              <span class="badge badge-amber">Owner Only</span>
+            </div>
+            <form id="admin-creds-form" class="stack-form">
+              <div class="form-group">
+                <label for="admin-cur-pass">Current Super Admin Password</label>
+                <input id="admin-cur-pass" type="password" required />
+              </div>
+              <div class="form-group">
+                <label for="admin-new-user">New Username (optional)</label>
+                <input id="admin-new-user" type="text" placeholder="Leave blank to keep current username" />
+              </div>
+              <div class="form-group">
+                <label for="admin-new-pass">New Password (optional, min 6 chars)</label>
+                <input id="admin-new-pass" type="password" placeholder="Leave blank to keep current password" />
+              </div>
+              <button type="submit" class="btn btn-primary">Update Super Admin</button>
+            </form>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='8') }}"></script>
+  <!-- Super Admin Password Reset Modal -->
+  <div id="admin-reset-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="admin-reset-title">
+    <div class="card modal-card">
+      <div class="card-header">
+        <h2 id="admin-reset-title">Reset User Password</h2>
+        <button type="button" id="admin-reset-close-btn" class="btn btn-sm btn-ghost">✕</button>
+      </div>
+      <p class="muted" style="margin-bottom:12px;">
+        Setting a new temporary password for <strong id="admin-reset-target-email">—</strong> (also clears any lockout).
+      </p>
+      <form id="admin-reset-form" class="stack-form">
+        <input id="admin-reset-user-id" type="hidden" />
+        <div class="form-group">
+          <label for="admin-reset-new-pw">New Password (min 6 chars)</label>
+          <input id="admin-reset-new-pw" type="password" minlength="6" required />
+        </div>
+        <div class="form-group">
+          <label for="admin-reset-confirm-pw">Confirm Password</label>
+          <input id="admin-reset-confirm-pw" type="password" minlength="6" required />
+        </div>
+        <div class="btn-row" style="justify-content:flex-end;">
+          <button type="button" id="admin-reset-cancel-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Reset User Password</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/app.js', v='11') }}"></script>
 </body>
 </html>

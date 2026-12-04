@@ -336,6 +336,248 @@ class TestAppIntegration(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(cli_pdf.exists() and cli_pdf.read_bytes().startswith(b"%PDF-1.4"))
 
+    def test_user_registration_email_login_and_logout(self):
+        # Initially no users exist -> has_users is False
+        st0 = self.client.get("/api/auth/status").get_json()
+        self.assertFalse(st0["has_users"])
+        self.assertIsNone(st0["user"])
+
+        # Reject invalid registration inputs
+        self.assertEqual(
+            self.client.post("/api/auth/register", json={"email": "bad", "first_name": "A", "last_name": "B", "password": "123456"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/register", json={"email": "a@b.com", "first_name": "A", "last_name": "B", "password": "123"}).status_code,
+            400,
+        )
+
+        # Create first user account
+        reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "Rahul@Example.com",
+                "first_name": "Rahul",
+                "last_name": "Sharma",
+                "password": "StrongPass123",
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        user_data = reg.get_json()["user"]
+        self.assertEqual(user_data["email"], "rahul@example.com")
+        self.assertNotIn("password_hash", user_data)
+
+        # Duplicate email rejected
+        dup = self.client.post(
+            "/api/auth/register",
+            json={"email": "rahul@example.com", "first_name": "R", "last_name": "S", "password": "StrongPass123"},
+        )
+        self.assertEqual(dup.status_code, 400)
+
+        # Now that a user exists, unauthenticated API access must return 401
+        self.assertEqual(self.client.get("/api/dashboard").status_code, 401)
+        self.assertEqual(self.client.post("/api/auth/login", json={"email": "rahul@example.com", "password": "wrong"}).status_code, 401)
+
+        # Sign in with email and password
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "rahul@example.com", "password": "StrongPass123"},
+        )
+        self.assertEqual(login.status_code, 200)
+        self.assertTrue(login.get_json()["authenticated"])
+        self.assertEqual(login.get_json()["user"]["first_name"], "Rahul")
+        self.assertEqual(self.client.get("/api/dashboard").status_code, 200)
+
+        # Logout locks APIs again
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(self.client.get("/api/dashboard").status_code, 401)
+
+    def test_super_admin_setup_login_access_control_and_tracking(self):
+        # Record a page visit and user registration/login
+        self.assertEqual(self.client.get("/", headers={"User-Agent": "TestBrowser/1.0"}).status_code, 200)
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "visitor@example.com", "first_name": "Kiran", "last_name": "Patel", "password": "UserPass99"},
+        )
+        self.client.post("/api/auth/login", json={"email": "visitor@example.com", "password": "UserPass99"})
+
+        # Regular logged-in user must NOT access Super Admin overview (403)
+        self.assertEqual(self.client.get("/api/admin/overview").status_code, 403)
+
+        # One-time Super Admin setup succeeds; second attempt is blocked (403)
+        setup1 = self.client.post("/api/admin/setup", json={"username": "owner_admin", "password": "OwnerSecret123"})
+        self.assertEqual(setup1.status_code, 201)
+        setup2 = self.client.post("/api/admin/setup", json={"username": "hacker", "password": "Password123"})
+        self.assertEqual(setup2.status_code, 403)
+
+        # Regular user logout + invalid admin login fails
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.get("/api/admin/overview").status_code, 401)
+        self.assertEqual(
+            self.client.post("/api/admin/login", json={"username": "owner_admin", "password": "wrong"}).status_code,
+            401,
+        )
+
+        # Valid Super Admin login succeeds and views registered users + visitor logs
+        adm_login = self.client.post(
+            "/api/admin/login",
+            json={"username": "owner_admin", "password": "OwnerSecret123"},
+        )
+        self.assertEqual(adm_login.status_code, 200)
+        self.assertTrue(adm_login.get_json()["is_super_admin"])
+
+        ov = self.client.get("/api/admin/overview")
+        self.assertEqual(ov.status_code, 200)
+        data = ov.get_json()
+        self.assertEqual(data["summary"]["total_users"], 1)
+        self.assertGreaterEqual(data["summary"]["total_visits"], 1)
+        self.assertEqual(data["users"][0]["email"], "visitor@example.com")
+        self.assertEqual(data["users"][0]["login_count"], 1)
+        self.assertIn("PAGE_VISIT", [v["event"] for v in data["visits"]])
+
+        # Delete user & update credentials
+        uid = data["users"][0]["id"]
+        self.assertEqual(self.client.delete(f"/api/admin/users/{uid}").status_code, 200)
+        upd = self.client.post(
+            "/api/admin/credentials",
+            json={"current_password": "OwnerSecret123", "new_username": "chief_admin", "new_password": "NewOwnerPass123"},
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.get_json()["admin_username"], "chief_admin")
+
+    def test_login_enhancements_lockout_recovery_profile_and_admin_reset(self):
+        # Confirm password mismatch rejected
+        bad_reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "sec@example.com",
+                "first_name": "Aman",
+                "last_name": "Verma",
+                "password": "Password1!",
+                "confirm_password": "Password2!",
+                "security_question": "Favorite city?",
+                "security_answer": "Jaipur",
+            },
+        )
+        self.assertEqual(bad_reg.status_code, 400)
+
+        # Successful registration with security question
+        reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "sec@example.com",
+                "first_name": "Aman",
+                "last_name": "Verma",
+                "password": "Password1!",
+                "confirm_password": "Password1!",
+                "security_question": "Favorite city?",
+                "security_answer": "Jaipur",
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        uid = reg.get_json()["user"]["id"]
+
+        # Brute-force lockout after 5 wrong login attempts
+        for _ in range(4):
+            r = self.client.post("/api/auth/login", json={"email": "sec@example.com", "password": "wrong"})
+            self.assertEqual(r.status_code, 401)
+        r5 = self.client.post("/api/auth/login", json={"email": "sec@example.com", "password": "wrong"})
+        self.assertEqual(r5.status_code, 429)
+        self.assertGreater(r5.get_json()["locked_seconds"], 0)
+
+        # Locked even with correct password until reset or expiry
+        r_locked = self.client.post("/api/auth/login", json={"email": "sec@example.com", "password": "Password1!"})
+        self.assertEqual(r_locked.status_code, 429)
+
+        # Forgot password recovery via security question clears lockout and sets new password
+        q_res = self.client.post("/api/auth/forgot/question", json={"email": "sec@example.com"})
+        self.assertEqual(q_res.status_code, 200)
+        self.assertEqual(q_res.get_json()["security_question"], "Favorite city?")
+
+        bad_ans = self.client.post(
+            "/api/auth/forgot/reset",
+            json={
+                "email": "sec@example.com",
+                "security_answer": "Delhi",
+                "new_password": "ResetPass1!",
+                "confirm_password": "ResetPass1!",
+            },
+        )
+        self.assertEqual(bad_ans.status_code, 400)
+
+        ok_reset = self.client.post(
+            "/api/auth/forgot/reset",
+            json={
+                "email": "sec@example.com",
+                "security_answer": "jaipur",
+                "new_password": "ResetPass1!",
+                "confirm_password": "ResetPass1!",
+            },
+        )
+        self.assertEqual(ok_reset.status_code, 200)
+
+        # Login with Remember Me works with the new password & issues persistent cookie
+        login_res = self.client.post(
+            "/api/auth/login",
+            json={"email": "sec@example.com", "password": "ResetPass1!", "remember": True},
+        )
+        self.assertEqual(login_res.status_code, 200)
+        cookie_hdr = login_res.headers.get("Set-Cookie", "")
+        self.assertIn("Expires=", cookie_hdr)
+
+        # User profile update and change password
+        prof = self.client.put(
+            "/api/profile",
+            json={"first_name": "Aman", "last_name": "Singh"},
+        )
+        self.assertEqual(prof.status_code, 200)
+        self.assertEqual(prof.get_json()["user"]["last_name"], "Singh")
+
+        bad_cpw = self.client.post(
+            "/api/profile/password",
+            json={"current_password": "wrong", "new_password": "Changed99!", "confirm_password": "Changed99!"},
+        )
+        self.assertEqual(bad_cpw.status_code, 401)
+        ok_cpw = self.client.post(
+            "/api/profile/password",
+            json={"current_password": "ResetPass1!", "new_password": "Changed99!", "confirm_password": "Changed99!"},
+        )
+        self.assertEqual(ok_cpw.status_code, 200)
+
+        # Logout and test Super Admin brute-force lockout + admin reset user password
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.post("/api/admin/setup", json={"username": "owner", "password": "OwnerPass1!"}).status_code, 201)
+        for _ in range(4):
+            self.assertEqual(self.client.post("/api/admin/login", json={"username": "owner", "password": "bad"}).status_code, 401)
+        adm_lock = self.client.post("/api/admin/login", json={"username": "owner", "password": "bad"})
+        self.assertEqual(adm_lock.status_code, 429)
+
+        # Clear admin lock via direct DB method (simulating expiry) and test admin resetting user password
+        self.app.config  # app instance sanity
+        # Instead of touching private internals, use CLI/db helper on the same temp DB
+        from storage.database import Database
+        Database(self.db_path)._set_setting_pair("admin_locked_until", 0)
+        self.assertEqual(
+            self.client.post("/api/admin/login", json={"username": "owner", "password": "OwnerPass1!"}).status_code,
+            200,
+        )
+        ov = self.client.get("/api/admin/overview").get_json()
+        events = [v["event"] for v in ov["visits"]]
+        self.assertIn("USER_LOCKED", events)
+        self.assertIn("ADMIN_LOCKED", events)
+        self.assertIn("PASSWORD_RESET", events)
+
+        reset_user = self.client.post(
+            f"/api/admin/users/{uid}/reset-password",
+            json={"new_password": "AdminSet99!"},
+        )
+        self.assertEqual(reset_user.status_code, 200)
+        self.client.post("/api/auth/logout")
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "sec@example.com", "password": "AdminSet99!"}).status_code,
+            200,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

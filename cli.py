@@ -1,6 +1,7 @@
 """Command-line interface (CLI) for NetGuard Network Port Scanner."""
 
 import argparse
+import getpass
 import sys
 from pathlib import Path
 
@@ -23,7 +24,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="netguard",
         description="NetGuard CLI — Authorized TCP/UDP Network Port Scanner",
     )
-    parser.add_argument("target", help="Authorized target IPv4 address or hostname")
+    parser.add_argument("target", nargs="?", help="Authorized target IPv4 address or hostname")
+    parser.add_argument("--setup-admin", action="store_true", help="Create or update the Super Admin username and password")
+    parser.add_argument("--admin-user", default=None, help="Super Admin username (used with --setup-admin)")
+    parser.add_argument("--admin-pass", default=None, help="Super Admin password (used with --setup-admin)")
     parser.add_argument(
         "-p", "--ports",
         default="21,22,23,25,53,80,110,143,443,445,3306,3389,8080",
@@ -54,6 +58,22 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.setup_admin:
+        db = Database()
+        username = args.admin_user or input("Super Admin Username: ").strip()
+        password = args.admin_pass or getpass.getpass("Super Admin Password (min 6 chars): ")
+        try:
+            saved_user = db.setup_super_admin(username, password, allow_overwrite=True)
+            db.add_log("INFO", "ADMIN_CLI_SETUP", f"Super Admin '{saved_user}' configured via CLI")
+            print(f"Super Admin configured successfully for username: {saved_user}")
+            return 0
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+
+    if not args.target:
+        parser.error("target is required unless --setup-admin is specified")
 
     try:
         target_info = resolve_target(args.target, restrict_private_only=args.private_only)

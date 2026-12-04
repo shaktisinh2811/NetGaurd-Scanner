@@ -506,6 +506,7 @@ input[type="text"],
 input[type="number"],
 input[type="search"],
 input[type="password"],
+input[type="email"],
 select {
   background: var(--bg-input);
   color: var(--text-primary);
@@ -1314,6 +1315,208 @@ select:focus {
   color: var(--text-muted);
   max-height: 180px;
   overflow-y: auto;
+}
+
+/* Login / Create Account Screen & Sidebar User Card */
+.auth-card {
+  max-width: 480px;
+}
+
+.auth-form {
+  width: 100%;
+  text-align: left;
+  margin-top: 4px;
+}
+
+.auth-switch-btn {
+  width: 100%;
+  font-size: 0.84rem;
+}
+
+.user-profile-box {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.user-profile-name {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.user-profile-email {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+/* Password Eye Toggle, Strength Meter, Recovery & Modal */
+.pw-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.pw-wrap input {
+  width: 100%;
+  padding-right: 40px;
+}
+
+.pw-toggle-btn {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+}
+
+.pw-toggle-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.pw-strength {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.pw-strength-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.pw-strength-bar {
+  height: 100%;
+  width: 0%;
+  transition: width 0.2s ease;
+  border-radius: 999px;
+}
+
+.pw-strength-bar.pw-weak { background: var(--red); }
+.pw-strength-bar.pw-fair { background: var(--amber); }
+.pw-strength-bar.pw-good { background: var(--cyan); }
+.pw-strength-bar.pw-strong { background: var(--green); }
+
+.pw-strength-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  min-width: 46px;
+  text-align: right;
+}
+
+.pw-strength-label.pw-weak { color: var(--red); }
+.pw-strength-label.pw-fair { color: var(--amber); }
+.pw-strength-label.pw-good { color: var(--cyan); }
+.pw-strength-label.pw-strong { color: var(--green); }
+
+.pw-match-hint {
+  font-size: 0.75rem;
+  margin-top: 4px;
+  display: block;
+}
+
+.pw-match-hint.match-ok { color: var(--green); }
+.pw-match-hint.match-bad { color: var(--red); }
+
+.auth-options-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.link-btn {
+  background: transparent;
+  border: none;
+  color: var(--cyan);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.auth-alert {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-align: left;
+  margin-top: 6px;
+}
+
+.auth-alert-warn {
+  background: var(--amber-dim);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.auth-alert-danger {
+  background: var(--red-dim);
+  color: var(--red);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.inline-action-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.inline-action-row input {
+  flex: 1;
+}
+
+.auth-question-box {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.84rem;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  background: rgba(5, 10, 20, 0.76);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 440px;
 }
 
 @media (max-width: 1024px) {

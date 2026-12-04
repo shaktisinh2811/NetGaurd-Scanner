@@ -6,6 +6,7 @@ import os
 import socket
 import urllib.error
 import urllib.request
+from datetime import timedelta
 from logging.handlers import RotatingFileHandler
 from typing import Dict
 
@@ -32,7 +33,7 @@ from scanner.validator import (
     validate_protocol,
     validate_scan_parameters,
 )
-from storage.database import Database
+from storage.database import AccountLockedError, Database
 from storage.exporter import EXPORTERS
 
 
@@ -62,6 +63,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     """Application factory for the Network Port Scanner web app."""
     app = Flask(__name__)
     app.secret_key = os.urandom(32) if db_path else _load_or_create_secret()
+    app.permanent_session_lifetime = timedelta(days=14)
     logger = _configure_logging()
     db = Database(db_path) if db_path else Database()
     scan_manager = ScanManager()
@@ -70,30 +72,145 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         scheduler.start()
 
     @app.before_request
-    def enforce_passcode_lock():
-        if not request.path.startswith("/api/") or request.path.startswith("/api/auth/"):
+    def enforce_auth():
+        if not request.path.startswith("/api/"):
             return None
+        if request.path.startswith("/api/auth/") or request.path in (
+            "/api/admin/status",
+            "/api/admin/setup",
+            "/api/admin/login",
+            "/api/admin/logout",
+        ):
+            return None
+
+        if request.path.startswith("/api/admin/"):
+            if not session.get("is_super_admin", False):
+                if session.get("user_id"):
+                    return jsonify({"error": "Forbidden: Super Admin access required."}), 403
+                return jsonify({"error": "Super Admin login required."}), 401
+            return None
+
+        if session.get("is_super_admin", False):
+            return None
+
+        has_users = db.has_users()
+        user = db.get_user(session.get("user_id")) if has_users else None
+        if has_users and user is None:
+            return jsonify({"error": "Authentication required. Please log in with your email and password."}), 401
         settings = db.get_settings()
         if bool(settings.get("auth_enabled", False)) and not session.get("authenticated", False):
             return jsonify({"error": "Authentication required. Please unlock NetGuard with your passcode."}), 401
         return None
 
+    def _visitor_ip() -> str:
+        fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return fwd or request.remote_addr or "unknown"
+
     @app.route("/")
     def index():
+        user = db.get_user(session.get("user_id"))
+        actor = user["email"] if user else (session.get("admin_username") or "")
+        db.record_visit(
+            event="PAGE_VISIT",
+            visitor_ip=_visitor_ip(),
+            user_email=actor,
+            user_agent=request.headers.get("User-Agent", ""),
+            details="Opened NetGuard web interface",
+        )
         return render_template("index.html")
 
     @app.route("/api/auth/status", methods=["GET"])
     def api_auth_status():
         settings = db.get_settings()
         auth_enabled = bool(settings.get("auth_enabled", False))
+        has_users = db.has_users()
+        is_admin = bool(session.get("is_super_admin", False))
+        user = db.get_user(session.get("user_id")) if has_users else None
+        if is_admin:
+            is_authed = True
+        elif has_users:
+            is_authed = user is not None and ((not auth_enabled) or bool(session.get("authenticated", False)))
+        else:
+            is_authed = (not auth_enabled) or bool(session.get("authenticated", False))
         return jsonify({
+            "has_users": has_users,
+            "user": user,
+            "has_admin": db.has_super_admin(),
+            "is_super_admin": is_admin,
+            "admin_username": session.get("admin_username") if is_admin else None,
             "auth_enabled": auth_enabled,
-            "authenticated": (not auth_enabled) or bool(session.get("authenticated", False)),
+            "authenticated": is_authed,
         })
+
+    @app.route("/api/auth/register", methods=["POST"])
+    def api_auth_register():
+        data = request.get_json(silent=True) or {}
+        password = str(data.get("password", ""))
+        if "confirm_password" in data and password != str(data.get("confirm_password", "")):
+            return jsonify({"error": "Passwords do not match."}), 400
+        try:
+            user = db.create_user(
+                email=str(data.get("email", "")),
+                first_name=str(data.get("first_name", "")),
+                last_name=str(data.get("last_name", "")),
+                password=password,
+                security_question=str(data.get("security_question", "")),
+                security_answer=str(data.get("security_answer", "")),
+            )
+            db.add_log("INFO", "USER_REGISTERED", f"Account created for {user['email']}")
+            db.record_visit(
+                event="USER_REGISTERED",
+                visitor_ip=_visitor_ip(),
+                user_email=str(user["email"]),
+                user_agent=request.headers.get("User-Agent", ""),
+                details=f"{user['first_name']} {user['last_name']} created account",
+            )
+            return jsonify({"created": True, "user": user}), 201
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.route("/api/auth/login", methods=["POST"])
     def api_auth_login():
         data = request.get_json(silent=True) or {}
+        if "email" in data or "password" in data:
+            email = str(data.get("email", "")).strip().lower()
+            password = str(data.get("password", ""))
+            try:
+                user = db.authenticate_user(email, password)
+            except AccountLockedError as exc:
+                db.add_log("WARN", "USER_LOCKED", f"Brute-force lockout triggered for '{email}'")
+                db.record_visit(
+                    event="USER_LOCKED",
+                    visitor_ip=_visitor_ip(),
+                    user_email=email,
+                    user_agent=request.headers.get("User-Agent", ""),
+                    details=str(exc),
+                )
+                return jsonify({"error": str(exc), "locked_seconds": exc.retry_after}), 429
+
+            if user is None:
+                db.add_log("WARN", "AUTH_FAILED", f"Invalid email/password login attempt for '{email}'")
+                db.record_visit(
+                    event="AUTH_FAILED",
+                    visitor_ip=_visitor_ip(),
+                    user_email=email,
+                    user_agent=request.headers.get("User-Agent", ""),
+                    details="Invalid user login attempt",
+                )
+                return jsonify({"error": "Invalid email or password."}), 401
+            session.permanent = bool(data.get("remember", False))
+            session["user_id"] = user["id"]
+            session["authenticated"] = True
+            db.add_log("INFO", "USER_LOGIN", f"Signed in as {user['email']}")
+            db.record_visit(
+                event="USER_LOGIN",
+                visitor_ip=_visitor_ip(),
+                user_email=str(user["email"]),
+                user_agent=request.headers.get("User-Agent", ""),
+                details=f"{user['first_name']} {user['last_name']} signed in",
+            )
+            return jsonify({"authenticated": True, "user": user})
+
         passcode = str(data.get("passcode", ""))
         if not db.verify_passcode(passcode):
             db.add_log("WARN", "AUTH_FAILED", "Invalid passcode login attempt")
@@ -102,10 +219,224 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         db.add_log("INFO", "AUTH_UNLOCKED", "Session unlocked with passcode")
         return jsonify({"authenticated": True})
 
+    @app.route("/api/auth/forgot/question", methods=["POST"])
+    def api_auth_forgot_question():
+        data = request.get_json(silent=True) or {}
+        email = str(data.get("email", "")).strip().lower()
+        info = db.get_user_security_question(email)
+        if info is None:
+            return jsonify({"error": "No registered account found for that email address."}), 404
+        if not info.get("has_question"):
+            return jsonify({
+                "error": "No security question was set on this account. Please ask the Super Admin to reset your password."
+            }), 400
+        return jsonify({"email": info["email"], "security_question": info["security_question"]})
+
+    @app.route("/api/auth/forgot/reset", methods=["POST"])
+    def api_auth_forgot_reset():
+        data = request.get_json(silent=True) or {}
+        email = str(data.get("email", "")).strip().lower()
+        new_pw = str(data.get("new_password", ""))
+        if "confirm_password" in data and new_pw != str(data.get("confirm_password", "")):
+            return jsonify({"error": "New passwords do not match."}), 400
+        try:
+            user = db.reset_password_with_security_answer(
+                email=email,
+                security_answer=str(data.get("security_answer", "")),
+                new_password=new_pw,
+            )
+            db.add_log("INFO", "PASSWORD_RESET", f"User password reset via security question for {user['email']}")
+            db.record_visit(
+                event="PASSWORD_RESET",
+                visitor_ip=_visitor_ip(),
+                user_email=str(user["email"]),
+                user_agent=request.headers.get("User-Agent", ""),
+                details="Password reset via security question",
+            )
+            return jsonify({"reset": True})
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.route("/api/profile", methods=["PUT"])
+    def api_profile_update():
+        uid = session.get("user_id")
+        if not uid:
+            return jsonify({"error": "Sign in with a user account to edit profile details."}), 401
+        data = request.get_json(silent=True) or {}
+        try:
+            updated = db.update_user_profile(
+                user_id=int(uid),
+                first_name=str(data.get("first_name", "")),
+                last_name=str(data.get("last_name", "")),
+                security_question=data.get("security_question"),
+                security_answer=data.get("security_answer"),
+            )
+            if updated is None:
+                return jsonify({"error": "User account not found."}), 404
+            db.add_log("INFO", "PROFILE_UPDATED", f"Updated profile for {updated['email']}")
+            return jsonify({"user": updated})
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.route("/api/profile/password", methods=["POST"])
+    def api_profile_change_password():
+        uid = session.get("user_id")
+        if not uid:
+            return jsonify({"error": "Sign in with a user account to change password."}), 401
+        data = request.get_json(silent=True) or {}
+        new_pw = str(data.get("new_password", ""))
+        if "confirm_password" in data and new_pw != str(data.get("confirm_password", "")):
+            return jsonify({"error": "New passwords do not match."}), 400
+        try:
+            user = db.change_user_password(
+                user_id=int(uid),
+                current_password=str(data.get("current_password", "")),
+                new_password=new_pw,
+            )
+            db.add_log("INFO", "PASSWORD_CHANGED", f"User changed password ({user['email']})")
+            return jsonify({"updated": True})
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 401
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
     @app.route("/api/auth/logout", methods=["POST"])
     def api_auth_logout():
+        session.pop("user_id", None)
         session.pop("authenticated", None)
+        session.pop("is_super_admin", None)
+        session.pop("admin_username", None)
         return jsonify({"authenticated": False})
+
+    # Super Admin Endpoints (Owner Only)
+    @app.route("/api/admin/status", methods=["GET"])
+    def api_admin_status():
+        is_admin = bool(session.get("is_super_admin", False))
+        return jsonify({
+            "has_admin": db.has_super_admin(),
+            "is_super_admin": is_admin,
+            "admin_username": session.get("admin_username") if is_admin else None,
+        })
+
+    @app.route("/api/admin/setup", methods=["POST"])
+    def api_admin_setup():
+        """One-time Super Admin registration when none is configured yet."""
+        data = request.get_json(silent=True) or {}
+        try:
+            admin_user = db.setup_super_admin(
+                username=str(data.get("username", "")),
+                password=str(data.get("password", "")),
+                allow_overwrite=False,
+            )
+            db.add_log("INFO", "ADMIN_SETUP", f"Super Admin account '{admin_user}' configured")
+            db.record_visit(
+                event="ADMIN_SETUP",
+                visitor_ip=_visitor_ip(),
+                user_email=admin_user,
+                user_agent=request.headers.get("User-Agent", ""),
+                details="Initial Super Admin configured",
+            )
+            return jsonify({"created": True, "username": admin_user}), 201
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.route("/api/admin/login", methods=["POST"])
+    def api_admin_login():
+        data = request.get_json(silent=True) or {}
+        username = str(data.get("username", ""))
+        password = str(data.get("password", ""))
+        try:
+            verified_user = db.authenticate_super_admin(username, password, enforce_lockout=True)
+        except AccountLockedError as exc:
+            db.add_log("WARN", "ADMIN_LOCKED", f"Super Admin lockout triggered for '{username}'")
+            db.record_visit(
+                event="ADMIN_LOCKED",
+                visitor_ip=_visitor_ip(),
+                user_email=username,
+                user_agent=request.headers.get("User-Agent", ""),
+                details=str(exc),
+            )
+            return jsonify({"error": str(exc), "locked_seconds": exc.retry_after}), 429
+
+        if verified_user is None:
+            db.add_log("WARN", "ADMIN_AUTH_FAILED", f"Failed Super Admin login for '{username}'")
+            db.record_visit(
+                event="ADMIN_AUTH_FAILED",
+                visitor_ip=_visitor_ip(),
+                user_email=username,
+                user_agent=request.headers.get("User-Agent", ""),
+                details="Failed Super Admin login attempt",
+            )
+            return jsonify({"error": "Invalid Super Admin username or password."}), 401
+
+        session.permanent = bool(data.get("remember", False))
+        session["is_super_admin"] = True
+        session["authenticated"] = True
+        session["admin_username"] = verified_user
+        db.add_log("INFO", "ADMIN_LOGIN", f"Super Admin '{verified_user}' signed in")
+        db.record_visit(
+            event="ADMIN_LOGIN",
+            visitor_ip=_visitor_ip(),
+            user_email=verified_user,
+            user_agent=request.headers.get("User-Agent", ""),
+            details="Super Admin signed in",
+        )
+        return jsonify({"is_super_admin": True, "admin_username": verified_user})
+
+    @app.route("/api/admin/logout", methods=["POST"])
+    def api_admin_logout():
+        session.pop("is_super_admin", None)
+        session.pop("admin_username", None)
+        return jsonify({"is_super_admin": False})
+
+    @app.route("/api/admin/overview", methods=["GET"])
+    def api_admin_overview():
+        return jsonify(db.get_admin_overview())
+
+    @app.route("/api/admin/users/<int:user_id>", methods=["DELETE"])
+    def api_admin_delete_user(user_id: int):
+        if not db.delete_user(user_id):
+            return jsonify({"error": "User not found."}), 404
+        db.add_log("INFO", "ADMIN_USER_DELETED", f"Super Admin deleted user #{user_id}")
+        return jsonify({"deleted": True, "id": user_id})
+
+    @app.route("/api/admin/users/<int:user_id>/reset-password", methods=["POST"])
+    def api_admin_reset_user_password(user_id: int):
+        data = request.get_json(silent=True) or {}
+        try:
+            updated = db.admin_reset_user_password(user_id, str(data.get("new_password", "")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if updated is None:
+            return jsonify({"error": "User not found."}), 404
+        db.add_log("INFO", "ADMIN_RESET_PASSWORD", f"Super Admin reset password for {updated['email']}")
+        db.record_visit(
+            event="ADMIN_RESET_PASSWORD",
+            visitor_ip=_visitor_ip(),
+            user_email=str(updated["email"]),
+            user_agent=request.headers.get("User-Agent", ""),
+            details=f"Password reset by Super Admin ({session.get('admin_username')})",
+        )
+        return jsonify({"reset": True, "user": updated})
+
+    @app.route("/api/admin/credentials", methods=["POST"])
+    def api_admin_update_credentials():
+        data = request.get_json(silent=True) or {}
+        cur_pw = str(data.get("current_password", ""))
+        cur_user = str(session.get("admin_username") or "")
+        if db.authenticate_super_admin(cur_user, cur_pw) is None:
+            return jsonify({"error": "Current Super Admin password is incorrect."}), 401
+        new_user = str(data.get("new_username", "")).strip() or cur_user
+        new_pw = str(data.get("new_password", "")) or cur_pw
+        try:
+            updated = db.setup_super_admin(new_user, new_pw, allow_overwrite=True)
+            session["admin_username"] = updated
+            db.add_log("INFO", "ADMIN_UPDATED", f"Super Admin credentials updated for '{updated}'")
+            return jsonify({"updated": True, "admin_username": updated})
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.route("/api/meta", methods=["GET"])
     def api_meta():

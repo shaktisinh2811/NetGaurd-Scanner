@@ -11,7 +11,14 @@ const state = {
   historyCache: [],
   settings: null,
   authEnabled: false,
+  hasUsers: false,
+  currentUser: null,
+  hasAdmin: false,
+  isSuperAdmin: false,
+  adminUsername: null,
   authenticated: true,
+  userLockTimer: null,
+  adminLockTimer: null,
 };
 
 const VIEW_META = {
@@ -21,6 +28,7 @@ const VIEW_META = {
   history: ["History & Compare", "Browse saved scans, re-scan targets, and compare port changes over time"],
   monitor: ["Discovery & Monitor", "Discover active hosts on your subnet and manage recurring scan schedules"],
   settings: ["Settings & Audit Logs", "Configure scanner limits, passcode lock, safety policy, and logs"],
+  admin: ["Super Admin Panel", "Owner-only visibility into tool visitors, logins, and registered user accounts"],
 };
 
 async function api(url, options = {}) {
@@ -38,7 +46,10 @@ async function api(url, options = {}) {
     showLockScreen();
   }
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.lockedSeconds = Number(data.locked_seconds || 0);
+    throw err;
   }
   return data;
 }
@@ -109,10 +120,218 @@ function notifyDesktop(title, body) {
   }
 }
 
+const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+const REMEMBER_KEY = "netguard_remember_email";
+
+function evaluatePasswordStrength(pw) {
+  const val = String(pw || "");
+  if (!val) return { pct: 0, label: "", cls: "" };
+  let score = 0;
+  if (val.length >= 6) score += 1;
+  if (val.length >= 10) score += 1;
+  if (/[a-z]/.test(val) && /[A-Z]/.test(val)) score += 1;
+  if (/\d/.test(val)) score += 0.5;
+  if (/[^A-Za-z0-9]/.test(val)) score += 0.5;
+  if (score <= 1.5) return { pct: 28, label: "Weak", cls: "pw-weak" };
+  if (score <= 2.5) return { pct: 56, label: "Fair", cls: "pw-fair" };
+  if (score <= 3.5) return { pct: 80, label: "Good", cls: "pw-good" };
+  return { pct: 100, label: "Strong", cls: "pw-strong" };
+}
+
+function bindStrengthMeter(inputId, wrapId, barId, labelId) {
+  const input = document.getElementById(inputId);
+  const wrap = document.getElementById(wrapId);
+  const bar = document.getElementById(barId);
+  const label = document.getElementById(labelId);
+  if (!input || !wrap || !bar || !label) return;
+  const update = () => {
+    const val = input.value;
+    if (!val) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    const info = evaluatePasswordStrength(val);
+    wrap.classList.remove("hidden");
+    bar.style.width = `${info.pct}%`;
+    bar.className = `pw-strength-bar ${info.cls}`;
+    label.textContent = info.label;
+    label.className = `pw-strength-label ${info.cls}`;
+  };
+  input.addEventListener("input", update);
+}
+
+function updateCapsLockState(isOn) {
+  ["auth-caps-warning", "admin-caps-warning"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("hidden", !isOn);
+  });
+}
+
+function initPasswordToggleButtons() {
+  document.querySelectorAll('input[type="password"]').forEach((input) => {
+    if (input.parentElement?.classList.contains("pw-wrap")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "pw-wrap";
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pw-toggle-btn";
+    btn.setAttribute("aria-label", "Show password");
+    btn.innerHTML = EYE_OPEN_SVG;
+    btn.addEventListener("click", () => {
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      btn.innerHTML = showing ? EYE_OPEN_SVG : EYE_OFF_SVG;
+      btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+    });
+    wrap.appendChild(btn);
+
+    const checkCaps = (e) => {
+      if (typeof e.getModifierState === "function") {
+        updateCapsLockState(e.getModifierState("CapsLock"));
+      }
+    };
+    input.addEventListener("keydown", checkCaps);
+    input.addEventListener("keyup", checkCaps);
+    input.addEventListener("blur", () => updateCapsLockState(false));
+  });
+}
+
+function startLockoutCountdown(bannerId, submitBtnId, seconds, timerKey) {
+  const banner = document.getElementById(bannerId);
+  const btn = document.getElementById(submitBtnId);
+  if (state[timerKey]) {
+    clearInterval(state[timerKey]);
+    state[timerKey] = null;
+  }
+  let remaining = Math.max(1, Number(seconds || 60));
+  const render = () => {
+    if (banner) {
+      banner.textContent = `Too many wrong attempts — login locked for ${remaining}s.`;
+      banner.classList.remove("hidden");
+    }
+    if (btn) btn.disabled = true;
+  };
+  render();
+  state[timerKey] = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      clearInterval(state[timerKey]);
+      state[timerKey] = null;
+      if (banner) banner.classList.add("hidden");
+      if (btn) btn.disabled = false;
+      return;
+    }
+    render();
+  }, 1000);
+}
+
+function loadRememberedEmail() {
+  try {
+    const raw = localStorage.getItem(REMEMBER_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveRememberedEmail(email, remember) {
+  try {
+    if (remember && email) {
+      localStorage.setItem(REMEMBER_KEY, JSON.stringify({ email, remember: true }));
+    } else {
+      localStorage.removeItem(REMEMBER_KEY);
+    }
+  } catch (_) {}
+}
+
+function showAuthScreen(mode = "login", prefillEmail = "") {
+  document.getElementById("main-app-shell").classList.add("hidden");
+  document.getElementById("welcome-screen").classList.add("hidden");
+  document.getElementById("lock-screen").classList.add("hidden");
+  document.getElementById("admin-auth-screen").classList.add("hidden");
+  document.getElementById("auth-screen").classList.remove("hidden");
+
+  const loginForm = document.getElementById("login-form");
+  const regForm = document.getElementById("register-form");
+  const forgotForm = document.getElementById("forgot-form");
+  const badge = document.getElementById("auth-badge");
+  const title = document.getElementById("auth-title");
+  const sub = document.getElementById("auth-subtitle");
+
+  loginForm.classList.add("hidden");
+  regForm.classList.add("hidden");
+  forgotForm.classList.add("hidden");
+
+  if (mode === "register") {
+    regForm.classList.remove("hidden");
+    badge.textContent = state.hasUsers ? "New Account" : "First-Time Setup";
+    title.textContent = "Create Your Account";
+    sub.textContent = "Enter your details, password, and a recovery security question to get started.";
+  } else if (mode === "forgot") {
+    forgotForm.classList.remove("hidden");
+    document.getElementById("forgot-step-reset").classList.add("hidden");
+    badge.textContent = "Password Recovery";
+    title.textContent = "Reset Your Password";
+    sub.textContent = "Verify your email and answer your security question to set a new password.";
+    if (prefillEmail) {
+      document.getElementById("forgot-email").value = prefillEmail;
+    }
+  } else {
+    loginForm.classList.remove("hidden");
+    badge.textContent = "Account Sign In";
+    title.textContent = "Sign In to NetGuard";
+    sub.textContent = "Enter your email and password to access the port scanner.";
+    const saved = loadRememberedEmail();
+    const rememberChk = document.getElementById("login-remember");
+    if (prefillEmail) {
+      document.getElementById("login-email").value = prefillEmail;
+    } else if (saved?.email) {
+      document.getElementById("login-email").value = saved.email;
+      if (rememberChk) rememberChk.checked = Boolean(saved.remember);
+    }
+  }
+}
+
+function showAdminAuthScreen() {
+  document.getElementById("main-app-shell").classList.add("hidden");
+  document.getElementById("welcome-screen").classList.add("hidden");
+  document.getElementById("lock-screen").classList.add("hidden");
+  document.getElementById("auth-screen").classList.add("hidden");
+  document.getElementById("admin-auth-screen").classList.remove("hidden");
+
+  const loginF = document.getElementById("admin-login-form");
+  const setupF = document.getElementById("admin-setup-form");
+  const badge = document.getElementById("admin-auth-badge");
+  const title = document.getElementById("admin-auth-title");
+  const sub = document.getElementById("admin-auth-subtitle");
+
+  if (!state.hasAdmin) {
+    loginF.classList.add("hidden");
+    setupF.classList.remove("hidden");
+    badge.textContent = "One-Time Owner Setup";
+    title.textContent = "Create Super Admin";
+    sub.textContent = "Set your private Super Admin username and password. Once saved, only you can access the Admin Panel.";
+  } else {
+    setupF.classList.add("hidden");
+    loginF.classList.remove("hidden");
+    badge.textContent = "Owner Only";
+    title.textContent = "Super Admin Login";
+    sub.textContent = "Sign in with your Super Admin username and password to view tool visitors and registered accounts.";
+  }
+}
+
 function showLockScreen() {
   document.getElementById("main-app-shell").classList.add("hidden");
   document.getElementById("welcome-screen").classList.add("hidden");
-  document.getElementById("lock-screen").classList.remove("hidden");
+  if (state.hasUsers && !state.currentUser) {
+    showAuthScreen("login");
+  } else {
+    document.getElementById("lock-screen").classList.remove("hidden");
+  }
 }
 
 function switchView(viewName) {
@@ -131,6 +350,7 @@ function switchView(viewName) {
   if (viewName === "dashboard") loadDashboard();
   if (viewName === "history") loadHistory();
   if (viewName === "monitor") loadMonitorView();
+  if (viewName === "admin") loadAdminPanel();
   if (viewName === "settings") {
     loadSettings();
     loadLogs();
@@ -853,15 +1073,99 @@ async function loadSchedules() {
 }
 
 /* Settings, Auth & Logs */
+function updateSidebarUser(user) {
+  const box = document.getElementById("sidebar-user-box");
+  if (state.isSuperAdmin) {
+    document.getElementById("sidebar-user-name").textContent = "Super Admin";
+    document.getElementById("sidebar-user-email").textContent = state.adminUsername || "Owner";
+    box.classList.remove("hidden");
+  } else if (user) {
+    document.getElementById("sidebar-user-name").textContent = `${user.first_name} ${user.last_name}`;
+    document.getElementById("sidebar-user-email").textContent = user.email;
+    box.classList.remove("hidden");
+  } else {
+    box.classList.add("hidden");
+  }
+  document.getElementById("nav-admin-btn").classList.toggle("hidden", !state.isSuperAdmin);
+}
+
 async function checkAuthStatus() {
   try {
     const auth = await api("/api/auth/status");
     state.authEnabled = Boolean(auth.auth_enabled);
+    state.hasUsers = Boolean(auth.has_users);
+    state.currentUser = auth.user || null;
+    state.hasAdmin = Boolean(auth.has_admin);
+    state.isSuperAdmin = Boolean(auth.is_super_admin);
+    state.adminUsername = auth.admin_username || null;
     state.authenticated = Boolean(auth.authenticated);
+    updateSidebarUser(state.currentUser);
     document.getElementById("sidebar-lock-btn").classList.toggle("hidden", !state.authEnabled);
     return auth;
   } catch (_) {
-    return { auth_enabled: false, authenticated: true };
+    return { auth_enabled: false, has_users: false, user: null, has_admin: false, is_super_admin: false, authenticated: false };
+  }
+}
+
+async function loadAdminPanel() {
+  if (!state.isSuperAdmin) return;
+  try {
+    const data = await api("/api/admin/overview");
+    const sum = data.summary || {};
+    document.getElementById("admin-kpi-users").textContent = sum.total_users ?? 0;
+    document.getElementById("admin-kpi-visits").textContent = sum.total_visits ?? 0;
+    document.getElementById("admin-kpi-logins").textContent = sum.total_logins ?? 0;
+    document.getElementById("admin-kpi-scans").textContent = sum.total_scans ?? 0;
+
+    const uBody = document.getElementById("admin-users-tbody");
+    const users = data.users || [];
+    if (users.length === 0) {
+      uBody.innerHTML = '<tr><td colspan="7" class="empty-cell">No registered users yet.</td></tr>';
+    } else {
+      uBody.innerHTML = users
+        .map(
+          (u) => `
+          <tr>
+            <td class="mono">#${u.id}</td>
+            <td><strong>${escapeHtml(u.first_name)} ${escapeHtml(u.last_name)}</strong></td>
+            <td class="mono">${escapeHtml(u.email)}</td>
+            <td>${formatDate(u.created_at)}</td>
+            <td>${formatDate(u.last_login_at)}</td>
+            <td><span class="badge badge-cyan">${u.login_count || 0}</span>${u.is_locked ? ' <span class="badge badge-amber">Locked</span>' : ""}</td>
+            <td>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm btn-secondary" data-admin-reset-user="${u.id}" data-admin-reset-email="${escapeHtml(u.email)}">Reset PW</button>
+                <button type="button" class="btn btn-sm btn-danger" data-admin-del-user="${u.id}">Delete</button>
+              </div>
+            </td>
+          </tr>`
+        )
+        .join("");
+    }
+
+    const vBody = document.getElementById("admin-visits-tbody");
+    const visits = data.visits || [];
+    if (visits.length === 0) {
+      vBody.innerHTML = '<tr><td colspan="5" class="empty-cell">No visitor records yet.</td></tr>';
+    } else {
+      vBody.innerHTML = visits
+        .map((v) => {
+          const isWarn = String(v.event).includes("FAILED") || String(v.event).includes("LOCKED");
+          const isAdmin = String(v.event).includes("ADMIN") || String(v.event).includes("RESET");
+          const bCls = isWarn ? "badge-closed" : isAdmin ? "badge-amber" : v.event === "USER_REGISTERED" ? "badge-open" : "badge-info";
+          return `
+          <tr>
+            <td>${formatDate(v.created_at)}</td>
+            <td><span class="badge ${bCls}">${escapeHtml(v.event)}</span></td>
+            <td class="mono">${escapeHtml(v.visitor_ip)}</td>
+            <td class="mono">${escapeHtml(v.user_email || "Guest")}</td>
+            <td class="muted">${escapeHtml(v.details)}${v.user_agent ? ` · ${escapeHtml(v.user_agent.slice(0, 48))}` : ""}</td>
+          </tr>`;
+        })
+        .join("");
+    }
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
 
@@ -881,6 +1185,25 @@ async function loadSettings() {
 
     state.authEnabled = Boolean(s.auth_enabled);
     document.getElementById("sidebar-lock-btn").classList.toggle("hidden", !state.authEnabled);
+
+    const profileCard = document.getElementById("user-profile-card");
+    if (profileCard) {
+      if (state.currentUser) {
+        profileCard.classList.remove("hidden");
+        document.getElementById("profile-email-badge").textContent = state.currentUser.email || "—";
+        document.getElementById("profile-first-name").value = state.currentUser.first_name || "";
+        document.getElementById("profile-last-name").value = state.currentUser.last_name || "";
+        if (state.currentUser.security_question) {
+          const qSel = document.getElementById("profile-sec-question");
+          if ([...qSel.options].some((o) => o.value === state.currentUser.security_question)) {
+            qSel.value = state.currentUser.security_question;
+          }
+        }
+        document.getElementById("profile-sec-answer").value = "";
+      } else {
+        profileCard.classList.add("hidden");
+      }
+    }
 
     const pill = document.getElementById("sidebar-policy-pill");
     const pillText = document.getElementById("sidebar-policy-text");
@@ -1328,18 +1651,350 @@ function initEvents() {
 
   const enterBtn = document.getElementById("enter-tool-btn");
   const welcomeScreen = document.getElementById("welcome-screen");
+  const authScreen = document.getElementById("auth-screen");
+  const adminAuthScreen = document.getElementById("admin-auth-screen");
   const lockScreen = document.getElementById("lock-screen");
   const mainShell = document.getElementById("main-app-shell");
+
+  const openWorkspace = (defaultView = null) => {
+    welcomeScreen.classList.add("hidden");
+    authScreen.classList.add("hidden");
+    adminAuthScreen.classList.add("hidden");
+    lockScreen.classList.add("hidden");
+    mainShell.classList.remove("hidden");
+    loadSettings();
+    if (defaultView) {
+      switchView(defaultView);
+    } else {
+      loadDashboard();
+    }
+  };
 
   enterBtn.addEventListener("click", async () => {
     welcomeScreen.classList.add("hidden");
     const auth = await checkAuthStatus();
-    if (auth.auth_enabled && !auth.authenticated) {
+    if (auth.is_super_admin) {
+      openWorkspace();
+    } else if (!auth.has_users) {
+      showAuthScreen("register");
+    } else if (!auth.user) {
+      showAuthScreen("login");
+    } else if (auth.auth_enabled && !auth.authenticated) {
       lockScreen.classList.remove("hidden");
     } else {
-      mainShell.classList.remove("hidden");
-      loadSettings();
-      loadDashboard();
+      openWorkspace();
+    }
+  });
+
+  initPasswordToggleButtons();
+  bindStrengthMeter("reg-password", "reg-pw-strength", "reg-pw-bar", "reg-pw-label");
+  bindStrengthMeter("forgot-new-password", "forgot-pw-strength", "forgot-pw-bar", "forgot-pw-label");
+  bindStrengthMeter("profile-new-pass", "profile-pw-strength", "profile-pw-bar", "profile-pw-label");
+
+  const regPwInput = document.getElementById("reg-password");
+  const regConfirmInput = document.getElementById("reg-confirm-password");
+  const regMatchHint = document.getElementById("reg-match-hint");
+  const syncRegMatch = () => {
+    const p1 = regPwInput.value;
+    const p2 = regConfirmInput.value;
+    if (!p2) {
+      regMatchHint.classList.add("hidden");
+      return;
+    }
+    regMatchHint.classList.remove("hidden");
+    const ok = p1 === p2;
+    regMatchHint.textContent = ok ? "Passwords match" : "Passwords do not match";
+    regMatchHint.className = `pw-match-hint ${ok ? "match-ok" : "match-bad"}`;
+  };
+  regPwInput.addEventListener("input", syncRegMatch);
+  regConfirmInput.addEventListener("input", syncRegMatch);
+
+  document.getElementById("show-register-btn").addEventListener("click", () => showAuthScreen("register"));
+  document.getElementById("show-login-btn").addEventListener("click", () => showAuthScreen("login"));
+  document.getElementById("show-forgot-btn").addEventListener("click", () => {
+    showAuthScreen("forgot", document.getElementById("login-email").value.trim());
+  });
+  document.getElementById("forgot-back-btn").addEventListener("click", () => showAuthScreen("login"));
+
+  document.getElementById("forgot-find-btn").addEventListener("click", async () => {
+    const email = document.getElementById("forgot-email").value.trim();
+    if (!email) {
+      showToast("Enter your registered email first.", "error");
+      return;
+    }
+    try {
+      const res = await api("/api/auth/forgot/question", {
+        method: "POST",
+        body: JSON.stringify({ email }),
+      });
+      document.getElementById("forgot-question-text").textContent = res.security_question;
+      document.getElementById("forgot-step-reset").classList.remove("hidden");
+      showToast("Security question loaded. Enter your answer and new password.", "info");
+    } catch (err) {
+      document.getElementById("forgot-step-reset").classList.add("hidden");
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("forgot-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = document.getElementById("forgot-email").value.trim();
+    const security_answer = document.getElementById("forgot-answer").value.trim();
+    const new_password = document.getElementById("forgot-new-password").value;
+    const confirm_password = document.getElementById("forgot-confirm-password").value;
+    if (document.getElementById("forgot-step-reset").classList.contains("hidden")) {
+      document.getElementById("forgot-find-btn").click();
+      return;
+    }
+    if (new_password !== confirm_password) {
+      showToast("New passwords do not match.", "error");
+      return;
+    }
+    try {
+      await api("/api/auth/forgot/reset", {
+        method: "POST",
+        body: JSON.stringify({ email, security_answer, new_password, confirm_password }),
+      });
+      document.getElementById("forgot-form").reset();
+      document.getElementById("forgot-pw-strength").classList.add("hidden");
+      showAuthScreen("login", email);
+      showToast("Password reset successfully! You can now sign in.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  document.getElementById("open-admin-auth-btn").addEventListener("click", async () => {
+    await checkAuthStatus();
+    showAdminAuthScreen();
+  });
+  document.getElementById("back-to-user-auth-btn").addEventListener("click", () => {
+    showAuthScreen(state.hasUsers ? "login" : "register");
+  });
+
+  document.getElementById("admin-setup-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = document.getElementById("admin-setup-user").value.trim();
+    const password = document.getElementById("admin-setup-pass").value;
+    const confirmPw = document.getElementById("admin-setup-confirm").value;
+    if (password !== confirmPw) {
+      showToast("Passwords do not match.", "error");
+      return;
+    }
+    try {
+      await api("/api/admin/setup", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      state.hasAdmin = true;
+      document.getElementById("admin-setup-form").reset();
+      document.getElementById("admin-login-user").value = username;
+      showAdminAuthScreen();
+      showToast("Super Admin created! Sign in with your username and password.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = document.getElementById("admin-login-user").value.trim();
+    const password = document.getElementById("admin-login-pass").value;
+    const remember = document.getElementById("admin-login-remember").checked;
+    try {
+      const res = await api("/api/admin/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password, remember }),
+      });
+      document.getElementById("admin-login-pass").value = "";
+      document.getElementById("admin-lockout-banner").classList.add("hidden");
+      state.isSuperAdmin = true;
+      state.adminUsername = res.admin_username;
+      state.authenticated = true;
+      updateSidebarUser(null);
+      openWorkspace("admin");
+      showToast(`Signed in as Super Admin (${res.admin_username}).`, "success");
+    } catch (err) {
+      if (err.status === 429 && err.lockedSeconds) {
+        startLockoutCountdown("admin-lockout-banner", "admin-login-submit-btn", err.lockedSeconds, "adminLockTimer");
+      }
+      showToast(err.message, "error");
+    }
+  });
+
+  const adminResetModal = document.getElementById("admin-reset-modal");
+  const closeAdminResetModal = () => {
+    adminResetModal.classList.add("hidden");
+    document.getElementById("admin-reset-form").reset();
+  };
+  document.getElementById("admin-reset-close-btn").addEventListener("click", closeAdminResetModal);
+  document.getElementById("admin-reset-cancel-btn").addEventListener("click", closeAdminResetModal);
+
+  document.getElementById("refresh-admin-btn").addEventListener("click", loadAdminPanel);
+  document.getElementById("admin-users-tbody").addEventListener("click", async (e) => {
+    const resetBtn = e.target.closest("button[data-admin-reset-user]");
+    if (resetBtn) {
+      document.getElementById("admin-reset-user-id").value = resetBtn.dataset.adminResetUser;
+      document.getElementById("admin-reset-target-email").textContent = resetBtn.dataset.adminResetEmail || "User";
+      adminResetModal.classList.remove("hidden");
+      return;
+    }
+    const btn = e.target.closest("button[data-admin-del-user]");
+    if (!btn) return;
+    const uid = Number(btn.dataset.adminDelUser);
+    try {
+      await api(`/api/admin/users/${uid}`, { method: "DELETE" });
+      showToast(`Deleted user #${uid}`, "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-reset-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const uid = Number(document.getElementById("admin-reset-user-id").value);
+    const new_password = document.getElementById("admin-reset-new-pw").value;
+    const confirm_password = document.getElementById("admin-reset-confirm-pw").value;
+    if (new_password !== confirm_password) {
+      showToast("Passwords do not match.", "error");
+      return;
+    }
+    try {
+      const res = await api(`/api/admin/users/${uid}/reset-password`, {
+        method: "POST",
+        body: JSON.stringify({ new_password }),
+      });
+      closeAdminResetModal();
+      showToast(`Password reset for ${res.user?.email || "user"}.`, "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-creds-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/admin/credentials", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: document.getElementById("admin-cur-pass").value,
+          new_username: document.getElementById("admin-new-user").value.trim(),
+          new_password: document.getElementById("admin-new-pass").value,
+        }),
+      });
+      state.adminUsername = res.admin_username;
+      updateSidebarUser(null);
+      document.getElementById("admin-creds-form").reset();
+      showToast(`Super Admin updated (${res.admin_username}).`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("register-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const first_name = document.getElementById("reg-first-name").value.trim();
+    const last_name = document.getElementById("reg-last-name").value.trim();
+    const email = document.getElementById("reg-email").value.trim();
+    const password = document.getElementById("reg-password").value;
+    const confirm_password = document.getElementById("reg-confirm-password").value;
+    const security_question = document.getElementById("reg-sec-question").value;
+    const security_answer = document.getElementById("reg-sec-answer").value.trim();
+    if (password !== confirm_password) {
+      showToast("Passwords do not match.", "error");
+      return;
+    }
+    try {
+      await api("/api/auth/register", {
+        method: "POST",
+        body: JSON.stringify({
+          first_name,
+          last_name,
+          email,
+          password,
+          confirm_password,
+          security_question,
+          security_answer,
+        }),
+      });
+      state.hasUsers = true;
+      document.getElementById("register-form").reset();
+      document.getElementById("reg-pw-strength").classList.add("hidden");
+      document.getElementById("reg-match-hint").classList.add("hidden");
+      showAuthScreen("login", email);
+      showToast("Account created! Now sign in with your email and password.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = document.getElementById("login-email").value.trim();
+    const password = document.getElementById("login-password").value;
+    const remember = document.getElementById("login-remember").checked;
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email, password, remember }),
+      });
+      saveRememberedEmail(email, remember);
+      document.getElementById("login-password").value = "";
+      document.getElementById("auth-lockout-banner").classList.add("hidden");
+      state.currentUser = res.user || null;
+      state.authenticated = true;
+      updateSidebarUser(state.currentUser);
+      openWorkspace();
+      showToast(`Welcome, ${state.currentUser?.first_name || "User"}!`, "success");
+    } catch (err) {
+      if (err.status === 429 && err.lockedSeconds) {
+        startLockoutCountdown("auth-lockout-banner", "login-submit-btn", err.lockedSeconds, "userLockTimer");
+      }
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("profile-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          first_name: document.getElementById("profile-first-name").value.trim(),
+          last_name: document.getElementById("profile-last-name").value.trim(),
+          security_question: document.getElementById("profile-sec-question").value,
+          security_answer: document.getElementById("profile-sec-answer").value.trim(),
+        }),
+      });
+      state.currentUser = res.user;
+      updateSidebarUser(state.currentUser);
+      document.getElementById("profile-sec-answer").value = "";
+      showToast("Profile updated successfully.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("profile-password-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const current_password = document.getElementById("profile-cur-pass").value;
+    const new_password = document.getElementById("profile-new-pass").value;
+    const confirm_password = document.getElementById("profile-confirm-pass").value;
+    if (new_password !== confirm_password) {
+      showToast("New passwords do not match.", "error");
+      return;
+    }
+    try {
+      await api("/api/profile/password", {
+        method: "POST",
+        body: JSON.stringify({ current_password, new_password, confirm_password }),
+      });
+      document.getElementById("profile-password-form").reset();
+      document.getElementById("profile-pw-strength").classList.add("hidden");
+      showToast("Your password has been changed.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
     }
   });
 
@@ -1352,18 +2007,33 @@ function initEvents() {
         body: JSON.stringify({ passcode }),
       });
       document.getElementById("unlock-passcode").value = "";
-      lockScreen.classList.add("hidden");
-      mainShell.classList.remove("hidden");
-      loadSettings();
-      loadDashboard();
+      state.authenticated = true;
+      openWorkspace();
       showToast("NetGuard unlocked.", "success");
     } catch (err) {
       showToast(err.message, "error");
     }
   });
 
+  document.getElementById("sidebar-logout-btn").addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" });
+    state.currentUser = null;
+    state.isSuperAdmin = false;
+    state.adminUsername = null;
+    state.authenticated = false;
+    updateSidebarUser(null);
+    if (state.currentView === "admin") switchView("dashboard");
+    showAuthScreen("login");
+    showToast("Logged out successfully.", "info");
+  });
+
   document.getElementById("sidebar-lock-btn").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" });
+    state.currentUser = null;
+    state.isSuperAdmin = false;
+    state.adminUsername = null;
+    state.authenticated = false;
+    updateSidebarUser(null);
     showLockScreen();
   });
 }
