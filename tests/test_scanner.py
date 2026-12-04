@@ -430,10 +430,19 @@ class TestAppIntegration(unittest.TestCase):
         self.assertEqual(ov.status_code, 200)
         data = ov.get_json()
         self.assertEqual(data["summary"]["total_users"], 1)
+        self.assertGreaterEqual(data["summary"]["unique_visitors"], 1)
         self.assertGreaterEqual(data["summary"]["total_visits"], 1)
         self.assertEqual(data["users"][0]["email"], "visitor@example.com")
         self.assertEqual(data["users"][0]["login_count"], 1)
-        self.assertIn("PAGE_VISIT", [v["event"] for v in data["visits"]])
+        self.assertGreaterEqual(len(data["visitors_summary"]), 1)
+        events = [v["event"] for v in data["visits"]]
+        self.assertIn("PAGE_VISIT", events)
+        self.assertIn("USER_LOGOUT", events)
+
+        # Dedicated /admin portal URL renders with admin portal flag
+        adm_page = self.client.get("/admin")
+        self.assertEqual(adm_page.status_code, 200)
+        self.assertIn('data-admin-portal="1"', adm_page.get_data(as_text=True))
 
         # Delete user & update credentials
         uid = data["users"][0]["id"]

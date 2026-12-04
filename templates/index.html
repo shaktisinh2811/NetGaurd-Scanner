@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='11') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='12') }}" />
 </head>
-<body>
+<body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
   <section id="welcome-screen" class="welcome-screen" aria-label="Welcome Screen">
     <div class="welcome-card">
@@ -168,9 +168,9 @@
         </button>
       </form>
 
-      <div style="width:100%; border-top:1px solid var(--border); padding-top:10px; margin-top:4px;">
+      <div id="open-admin-auth-wrap" class="admin-entry-wrap hidden">
         <button type="button" id="open-admin-auth-btn" class="btn btn-sm btn-ghost auth-switch-btn">
-          Super Admin Access (Owner Only) →
+          Super Admin Setup (Owner Only) →
         </button>
       </div>
     </div>
@@ -1016,11 +1016,16 @@
 
       <!-- VIEW 7: SUPER ADMIN PANEL (OWNER ONLY) -->
       <section id="view-admin" class="view">
-        <div class="kpi-grid">
+        <div class="kpi-grid admin-kpi-grid">
           <div class="card kpi-card">
             <div class="kpi-label">Registered Users</div>
             <div class="kpi-value accent-cyan" id="admin-kpi-users">0</div>
             <div class="kpi-meta">Created accounts</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">Unique Visitors</div>
+            <div class="kpi-value" id="admin-kpi-unique-visitors">0</div>
+            <div class="kpi-meta">Distinct IP / browser</div>
           </div>
           <div class="card kpi-card">
             <div class="kpi-label">Total Tool Visits</div>
@@ -1042,7 +1047,10 @@
         <div class="card">
           <div class="card-header">
             <h2>Registered User Accounts</h2>
-            <button type="button" id="refresh-admin-btn" class="btn btn-sm btn-secondary">Refresh Data</button>
+            <div class="btn-row">
+              <input id="admin-user-search" type="search" class="admin-filter-input" placeholder="Search name or email..." />
+              <button type="button" id="refresh-admin-btn" class="btn btn-sm btn-secondary">Refresh Data</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -1051,6 +1059,7 @@
                   <th>ID</th>
                   <th>Full Name</th>
                   <th>Email Address</th>
+                  <th>Recovery Question</th>
                   <th>Created At</th>
                   <th>Last Login</th>
                   <th>Logins</th>
@@ -1058,57 +1067,93 @@
                 </tr>
               </thead>
               <tbody id="admin-users-tbody">
-                <tr><td colspan="7" class="empty-cell">No registered users yet.</td></tr>
+                <tr><td colspan="8" class="empty-cell">No registered users yet.</td></tr>
               </tbody>
             </table>
           </div>
         </div>
 
-        <div class="scanner-layout">
-          <div class="card">
-            <div class="card-header">
-              <h2>Visitor &amp; Access Tracking Log</h2>
-              <span class="badge badge-cyan">Live Audit</span>
-            </div>
-            <div class="table-wrap compact-table">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Event</th>
-                    <th>Visitor IP</th>
-                    <th>User / Email</th>
-                    <th>Browser &amp; Details</th>
-                  </tr>
-                </thead>
-                <tbody id="admin-visits-tbody">
-                  <tr><td colspan="5" class="empty-cell">No visitor records yet.</td></tr>
-                </tbody>
-              </table>
-            </div>
+        <div class="card" style="margin-top: 18px;">
+          <div class="card-header">
+            <h2>All Tool Visitors (Active &amp; Past Guests / Users)</h2>
+            <span class="badge badge-cyan">Live Visitor Summary</span>
           </div>
+          <div class="table-wrap compact-table">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Visitor IP</th>
+                  <th>Visitor / User Account</th>
+                  <th>Browser &amp; OS</th>
+                  <th>Events</th>
+                  <th>Last Event</th>
+                  <th>First Seen</th>
+                  <th>Last Seen</th>
+                </tr>
+              </thead>
+              <tbody id="admin-visitors-summary-tbody">
+                <tr><td colspan="7" class="empty-cell">No visitors tracked yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
 
-          <div class="card">
-            <div class="card-header">
-              <h2>Update Super Admin Credentials</h2>
-              <span class="badge badge-amber">Owner Only</span>
+        <div class="card" style="margin-top: 18px;">
+          <div class="card-header">
+            <h2>Detailed Visitor &amp; Access Tracking Log</h2>
+            <div class="btn-row">
+              <select id="admin-visit-filter" class="admin-filter-select">
+                <option value="all">All Events</option>
+                <option value="visits">Page Visits Only</option>
+                <option value="auth">Accounts &amp; Logins</option>
+                <option value="warn">Failed &amp; Locked Alerts</option>
+                <option value="scans">Scans &amp; Discovery</option>
+              </select>
+              <span class="badge badge-cyan">Auto-Refreshing</span>
             </div>
-            <form id="admin-creds-form" class="stack-form">
-              <div class="form-group">
-                <label for="admin-cur-pass">Current Super Admin Password</label>
-                <input id="admin-cur-pass" type="password" required />
-              </div>
-              <div class="form-group">
-                <label for="admin-new-user">New Username (optional)</label>
-                <input id="admin-new-user" type="text" placeholder="Leave blank to keep current username" />
-              </div>
-              <div class="form-group">
-                <label for="admin-new-pass">New Password (optional, min 6 chars)</label>
-                <input id="admin-new-pass" type="password" placeholder="Leave blank to keep current password" />
-              </div>
-              <button type="submit" class="btn btn-primary">Update Super Admin</button>
-            </form>
           </div>
+          <div class="table-wrap compact-table">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Event</th>
+                  <th>Visitor IP</th>
+                  <th>User / Email</th>
+                  <th>Browser &amp; OS</th>
+                  <th>Activity Details</th>
+                </tr>
+              </thead>
+              <tbody id="admin-visits-tbody">
+                <tr><td colspan="6" class="empty-cell">No visitor records yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 18px; max-width: 560px;">
+          <div class="card-header">
+            <h2>Update Super Admin Credentials</h2>
+            <span class="badge badge-amber">Owner Only</span>
+          </div>
+          <p class="muted" style="font-size: 0.83rem; margin-bottom: 12px;">
+            Private Owner Portal URL: <code class="mono">/admin</code> (hidden from public visitor login).
+          </p>
+          <form id="admin-creds-form" class="stack-form">
+            <div class="form-group">
+              <label for="admin-cur-pass">Current Super Admin Password</label>
+              <input id="admin-cur-pass" type="password" required />
+            </div>
+            <div class="form-group">
+              <label for="admin-new-user">New Username (optional)</label>
+              <input id="admin-new-user" type="text" placeholder="Leave blank to keep current username" />
+            </div>
+            <div class="form-group">
+              <label for="admin-new-pass">New Password (optional, min 6 chars)</label>
+              <input id="admin-new-pass" type="password" placeholder="Leave blank to keep current password" />
+            </div>
+            <button type="submit" class="btn btn-primary">Update Super Admin</button>
+          </form>
         </div>
       </section>
     </main>
@@ -1142,6 +1187,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='11') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='12') }}"></script>
 </body>
 </html>

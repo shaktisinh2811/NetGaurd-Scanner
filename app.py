@@ -106,18 +106,30 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
         return fwd or request.remote_addr or "unknown"
 
+    def _current_actor() -> str:
+        user = db.get_user(session.get("user_id"))
+        if user:
+            return str(user["email"])
+        return str(session.get("admin_username") or "")
+
+    def _log_visit(event: str, user_email=None, details: str = "") -> None:
+        db.record_visit(
+            event=event,
+            visitor_ip=_visitor_ip(),
+            user_email=user_email if user_email is not None else _current_actor(),
+            user_agent=request.headers.get("User-Agent", ""),
+            details=details,
+        )
+
     @app.route("/")
     def index():
-        user = db.get_user(session.get("user_id"))
-        actor = user["email"] if user else (session.get("admin_username") or "")
-        db.record_visit(
-            event="PAGE_VISIT",
-            visitor_ip=_visitor_ip(),
-            user_email=actor,
-            user_agent=request.headers.get("User-Agent", ""),
-            details="Opened NetGuard web interface",
-        )
-        return render_template("index.html")
+        _log_visit("PAGE_VISIT", details="Opened NetGuard web interface")
+        return render_template("index.html", open_admin_portal=False)
+
+    @app.route("/admin")
+    def admin_portal():
+        _log_visit("PAGE_VISIT", details="Opened Super Admin portal")
+        return render_template("index.html", open_admin_portal=True)
 
     @app.route("/api/auth/status", methods=["GET"])
     def api_auth_status():
@@ -302,6 +314,14 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
 
     @app.route("/api/auth/logout", methods=["POST"])
     def api_auth_logout():
+        actor = _current_actor()
+        was_admin = bool(session.get("is_super_admin", False))
+        if actor:
+            _log_visit(
+                "ADMIN_LOGOUT" if was_admin else "USER_LOGOUT",
+                user_email=actor,
+                details="Signed out",
+            )
         session.pop("user_id", None)
         session.pop("authenticated", None)
         session.pop("is_super_admin", None)
@@ -584,6 +604,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 timeout=data.get("timeout", settings.get("default_timeout")),
                 max_workers=data.get("max_workers"),
             )
+            _log_visit("SCAN_STARTED", details=f"Scanned {job.target_ip} ({port_spec})")
             return jsonify(job.snapshot()), 202
         except ValidationError as exc:
             db.add_log("WARN", "SCAN_REJECTED", f"Target='{target_raw}' Reason={exc}")
@@ -704,6 +725,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 "SUBNET_DISCOVERY",
                 f"Discovered {result['online_count']} host(s) in {result['subnet']} ({result['duration_sec']}s)",
             )
+            _log_visit("DISCOVERY_RUN", details=f"Discovered {result['subnet']} ({result['online_count']} host(s))")
             return jsonify(result)
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400

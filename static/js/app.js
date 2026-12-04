@@ -19,6 +19,8 @@ const state = {
   authenticated: true,
   userLockTimer: null,
   adminLockTimer: null,
+  adminCache: null,
+  adminRefreshTimer: null,
 };
 
 const VIEW_META = {
@@ -248,12 +250,19 @@ function saveRememberedEmail(email, remember) {
   } catch (_) {}
 }
 
+function syncAdminEntryVisibility() {
+  const wrap = document.getElementById("open-admin-auth-wrap");
+  if (!wrap) return;
+  wrap.classList.toggle("hidden", Boolean(state.hasAdmin || state.isSuperAdmin));
+}
+
 function showAuthScreen(mode = "login", prefillEmail = "") {
   document.getElementById("main-app-shell").classList.add("hidden");
   document.getElementById("welcome-screen").classList.add("hidden");
   document.getElementById("lock-screen").classList.add("hidden");
   document.getElementById("admin-auth-screen").classList.add("hidden");
   document.getElementById("auth-screen").classList.remove("hidden");
+  syncAdminEntryVisibility();
 
   const loginForm = document.getElementById("login-form");
   const regForm = document.getElementById("register-form");
@@ -350,7 +359,19 @@ function switchView(viewName) {
   if (viewName === "dashboard") loadDashboard();
   if (viewName === "history") loadHistory();
   if (viewName === "monitor") loadMonitorView();
-  if (viewName === "admin") loadAdminPanel();
+  if (viewName === "admin") {
+    loadAdminPanel();
+    if (!state.adminRefreshTimer) {
+      state.adminRefreshTimer = setInterval(() => {
+        if (state.currentView === "admin" && state.isSuperAdmin && !document.getElementById("main-app-shell").classList.contains("hidden")) {
+          loadAdminPanel();
+        }
+      }, 10000);
+    }
+  } else if (state.adminRefreshTimer) {
+    clearInterval(state.adminRefreshTimer);
+    state.adminRefreshTimer = null;
+  }
   if (viewName === "settings") {
     loadSettings();
     loadLogs();
@@ -1087,6 +1108,7 @@ function updateSidebarUser(user) {
     box.classList.add("hidden");
   }
   document.getElementById("nav-admin-btn").classList.toggle("hidden", !state.isSuperAdmin);
+  syncAdminEntryVisibility();
 }
 
 async function checkAuthStatus() {
@@ -1107,63 +1129,152 @@ async function checkAuthStatus() {
   }
 }
 
+function parseBrowserInfo(ua) {
+  const s = String(ua || "");
+  if (!s) return "Unknown Client";
+  let os = "Unknown OS";
+  if (/Windows NT/i.test(s)) os = "Windows";
+  else if (/Android/i.test(s)) os = "Android";
+  else if (/iPhone|iPad|iOS/i.test(s)) os = "iOS";
+  else if (/Mac OS X|Macintosh/i.test(s)) os = "macOS";
+  else if (/Linux/i.test(s)) os = "Linux";
+
+  let browser = "";
+  const edg = s.match(/Edg\/(\d+)/);
+  const opr = s.match(/OPR\/(\d+)/);
+  const chr = s.match(/Chrome\/(\d+)/);
+  const ffx = s.match(/Firefox\/(\d+)/);
+  const saf = s.match(/Version\/(\d+).*Safari/);
+  if (edg) browser = `Edge ${edg[1]}`;
+  else if (opr) browser = `Opera ${opr[1]}`;
+  else if (chr) browser = `Chrome ${chr[1]}`;
+  else if (ffx) browser = `Firefox ${ffx[1]}`;
+  else if (saf) browser = `Safari ${saf[1]}`;
+  else browser = s.slice(0, 32);
+
+  return `${browser} · ${os}`;
+}
+
+function eventBadgeHtml(ev) {
+  const evt = String(ev || "INFO");
+  const isWarn = evt.includes("FAILED") || evt.includes("LOCKED");
+  const isAdmin = evt.includes("ADMIN") || evt.includes("RESET");
+  const cls = isWarn
+    ? "badge-closed"
+    : isAdmin
+      ? "badge-amber"
+      : evt === "USER_REGISTERED"
+        ? "badge-open"
+        : evt === "USER_LOGIN"
+          ? "badge-cyan"
+          : "badge-info";
+  return `<span class="badge ${cls}">${escapeHtml(evt)}</span>`;
+}
+
+function renderAdminTables() {
+  const data = state.adminCache;
+  if (!data) return;
+
+  const searchQ = (document.getElementById("admin-user-search")?.value || "").trim().toLowerCase();
+  const uBody = document.getElementById("admin-users-tbody");
+  const users = (data.users || []).filter((u) => {
+    if (!searchQ) return true;
+    return `${u.first_name} ${u.last_name} ${u.email}`.toLowerCase().includes(searchQ);
+  });
+  if (users.length === 0) {
+    uBody.innerHTML = '<tr><td colspan="8" class="empty-cell">No matching registered users found.</td></tr>';
+  } else {
+    uBody.innerHTML = users
+      .map(
+        (u) => `
+        <tr>
+          <td class="mono">#${u.id}</td>
+          <td><strong>${escapeHtml(u.first_name)} ${escapeHtml(u.last_name)}</strong></td>
+          <td class="mono">${escapeHtml(u.email)}</td>
+          <td class="muted">${u.has_security_question ? escapeHtml(u.security_question) : "Not set"}</td>
+          <td>${formatDate(u.created_at)}</td>
+          <td>${formatDate(u.last_login_at)}</td>
+          <td><span class="badge badge-cyan">${u.login_count || 0}</span>${u.is_locked ? ' <span class="badge badge-amber">Locked</span>' : ""}</td>
+          <td>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm btn-secondary" data-admin-reset-user="${u.id}" data-admin-reset-email="${escapeHtml(u.email)}">Reset PW</button>
+              <button type="button" class="btn btn-sm btn-danger" data-admin-del-user="${u.id}">Delete</button>
+            </div>
+          </td>
+        </tr>`
+      )
+      .join("");
+  }
+
+  const vsBody = document.getElementById("admin-visitors-summary-tbody");
+  const vsList = data.visitors_summary || [];
+  if (vsList.length === 0) {
+    vsBody.innerHTML = '<tr><td colspan="7" class="empty-cell">No visitors tracked yet.</td></tr>';
+  } else {
+    vsBody.innerHTML = vsList
+      .map((vs) => {
+        const actorHtml = vs.user_email
+          ? `<span class="mono">${escapeHtml(vs.user_email)}</span>`
+          : '<span class="badge badge-muted">Guest Visitor</span>';
+        return `
+        <tr>
+          <td class="mono">${escapeHtml(vs.visitor_ip)}</td>
+          <td>${actorHtml}</td>
+          <td>${escapeHtml(parseBrowserInfo(vs.user_agent))}</td>
+          <td><span class="badge badge-cyan">${vs.visit_count || 0}</span></td>
+          <td>${eventBadgeHtml(vs.last_event)}</td>
+          <td>${formatDate(vs.first_seen)}</td>
+          <td>${formatDate(vs.last_seen)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  const filterMode = document.getElementById("admin-visit-filter")?.value || "all";
+  const vBody = document.getElementById("admin-visits-tbody");
+  const visits = (data.visits || []).filter((v) => {
+    const ev = String(v.event || "");
+    if (filterMode === "visits") return ev === "PAGE_VISIT";
+    if (filterMode === "auth") return ev.startsWith("USER_") || ev.includes("PASSWORD");
+    if (filterMode === "warn") return ev.includes("FAILED") || ev.includes("LOCKED");
+    if (filterMode === "scans") return ev.includes("SCAN") || ev.includes("DISCOVERY");
+    return true;
+  });
+  if (visits.length === 0) {
+    vBody.innerHTML = '<tr><td colspan="6" class="empty-cell">No matching visitor records yet.</td></tr>';
+  } else {
+    vBody.innerHTML = visits
+      .map((v) => {
+        const actorHtml = v.user_email
+          ? `<span class="mono">${escapeHtml(v.user_email)}</span>`
+          : '<span class="badge badge-muted">Guest Visitor</span>';
+        return `
+        <tr>
+          <td>${formatDate(v.created_at)}</td>
+          <td>${eventBadgeHtml(v.event)}</td>
+          <td class="mono">${escapeHtml(v.visitor_ip)}</td>
+          <td>${actorHtml}</td>
+          <td>${escapeHtml(parseBrowserInfo(v.user_agent))}</td>
+          <td class="muted">${escapeHtml(v.details || "—")}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+}
+
 async function loadAdminPanel() {
   if (!state.isSuperAdmin) return;
   try {
     const data = await api("/api/admin/overview");
+    state.adminCache = data;
     const sum = data.summary || {};
     document.getElementById("admin-kpi-users").textContent = sum.total_users ?? 0;
+    const uniqEl = document.getElementById("admin-kpi-unique-visitors");
+    if (uniqEl) uniqEl.textContent = sum.unique_visitors ?? 0;
     document.getElementById("admin-kpi-visits").textContent = sum.total_visits ?? 0;
     document.getElementById("admin-kpi-logins").textContent = sum.total_logins ?? 0;
     document.getElementById("admin-kpi-scans").textContent = sum.total_scans ?? 0;
-
-    const uBody = document.getElementById("admin-users-tbody");
-    const users = data.users || [];
-    if (users.length === 0) {
-      uBody.innerHTML = '<tr><td colspan="7" class="empty-cell">No registered users yet.</td></tr>';
-    } else {
-      uBody.innerHTML = users
-        .map(
-          (u) => `
-          <tr>
-            <td class="mono">#${u.id}</td>
-            <td><strong>${escapeHtml(u.first_name)} ${escapeHtml(u.last_name)}</strong></td>
-            <td class="mono">${escapeHtml(u.email)}</td>
-            <td>${formatDate(u.created_at)}</td>
-            <td>${formatDate(u.last_login_at)}</td>
-            <td><span class="badge badge-cyan">${u.login_count || 0}</span>${u.is_locked ? ' <span class="badge badge-amber">Locked</span>' : ""}</td>
-            <td>
-              <div class="btn-row">
-                <button type="button" class="btn btn-sm btn-secondary" data-admin-reset-user="${u.id}" data-admin-reset-email="${escapeHtml(u.email)}">Reset PW</button>
-                <button type="button" class="btn btn-sm btn-danger" data-admin-del-user="${u.id}">Delete</button>
-              </div>
-            </td>
-          </tr>`
-        )
-        .join("");
-    }
-
-    const vBody = document.getElementById("admin-visits-tbody");
-    const visits = data.visits || [];
-    if (visits.length === 0) {
-      vBody.innerHTML = '<tr><td colspan="5" class="empty-cell">No visitor records yet.</td></tr>';
-    } else {
-      vBody.innerHTML = visits
-        .map((v) => {
-          const isWarn = String(v.event).includes("FAILED") || String(v.event).includes("LOCKED");
-          const isAdmin = String(v.event).includes("ADMIN") || String(v.event).includes("RESET");
-          const bCls = isWarn ? "badge-closed" : isAdmin ? "badge-amber" : v.event === "USER_REGISTERED" ? "badge-open" : "badge-info";
-          return `
-          <tr>
-            <td>${formatDate(v.created_at)}</td>
-            <td><span class="badge ${bCls}">${escapeHtml(v.event)}</span></td>
-            <td class="mono">${escapeHtml(v.visitor_ip)}</td>
-            <td class="mono">${escapeHtml(v.user_email || "Guest")}</td>
-            <td class="muted">${escapeHtml(v.details)}${v.user_agent ? ` · ${escapeHtml(v.user_agent.slice(0, 48))}` : ""}</td>
-          </tr>`;
-        })
-        .join("");
-    }
+    renderAdminTables();
   } catch (err) {
     showToast(err.message, "error");
   }
@@ -1768,6 +1879,9 @@ function initEvents() {
     showAdminAuthScreen();
   });
   document.getElementById("back-to-user-auth-btn").addEventListener("click", () => {
+    if (window.location.pathname === "/admin") {
+      window.history.replaceState(null, "", "/");
+    }
     showAuthScreen(state.hasUsers ? "login" : "register");
   });
 
@@ -1830,6 +1944,8 @@ function initEvents() {
   document.getElementById("admin-reset-cancel-btn").addEventListener("click", closeAdminResetModal);
 
   document.getElementById("refresh-admin-btn").addEventListener("click", loadAdminPanel);
+  document.getElementById("admin-user-search").addEventListener("input", renderAdminTables);
+  document.getElementById("admin-visit-filter").addEventListener("change", renderAdminTables);
   document.getElementById("admin-users-tbody").addEventListener("click", async (e) => {
     const resetBtn = e.target.closest("button[data-admin-reset-user]");
     if (resetBtn) {
@@ -2021,6 +2137,10 @@ function initEvents() {
     state.isSuperAdmin = false;
     state.adminUsername = null;
     state.authenticated = false;
+    if (state.adminRefreshTimer) {
+      clearInterval(state.adminRefreshTimer);
+      state.adminRefreshTimer = null;
+    }
     updateSidebarUser(null);
     if (state.currentView === "admin") switchView("dashboard");
     showAuthScreen("login");
@@ -2038,7 +2158,24 @@ function initEvents() {
   });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   initEvents();
-  checkAuthStatus();
+  const auth = await checkAuthStatus();
+  const isAdminPortal =
+    document.body?.dataset?.adminPortal === "1" ||
+    window.location.pathname === "/admin" ||
+    new URLSearchParams(window.location.search).get("admin") === "1";
+
+  if (isAdminPortal) {
+    if (auth.is_super_admin) {
+      document.getElementById("welcome-screen").classList.add("hidden");
+      document.getElementById("auth-screen").classList.add("hidden");
+      document.getElementById("admin-auth-screen").classList.add("hidden");
+      document.getElementById("main-app-shell").classList.remove("hidden");
+      loadSettings();
+      switchView("admin");
+    } else {
+      showAdminAuthScreen();
+    }
+  }
 });

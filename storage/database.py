@@ -710,14 +710,49 @@ class Database:
             )
             total_scans = int(conn.execute("SELECT COUNT(*) AS c FROM scans").fetchone()["c"])
 
+            visitors_summary = []
+            for r in conn.execute(
+                """
+                SELECT
+                    visitor_ip,
+                    user_email,
+                    user_agent,
+                    COUNT(*) AS visit_count,
+                    MIN(created_at) AS first_seen,
+                    MAX(created_at) AS last_seen,
+                    (
+                        SELECT v2.event
+                        FROM visit_logs v2
+                        WHERE v2.visitor_ip = visit_logs.visitor_ip
+                          AND v2.user_email = visit_logs.user_email
+                          AND v2.user_agent = visit_logs.user_agent
+                        ORDER BY v2.id DESC
+                        LIMIT 1
+                    ) AS last_event
+                FROM visit_logs
+                GROUP BY visitor_ip, user_email, user_agent
+                ORDER BY MAX(id) DESC
+                LIMIT 100
+                """
+            ).fetchall():
+                visitors_summary.append(dict(r))
+
+            unique_ips = int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT visitor_ip || '|' || user_agent) AS c FROM visit_logs"
+                ).fetchone()["c"]
+            )
+
         return {
             "summary": {
                 "total_users": len(users),
+                "unique_visitors": unique_ips,
                 "total_visits": total_visits,
                 "total_logins": total_logins,
                 "total_scans": total_scans,
             },
             "users": users,
+            "visitors_summary": visitors_summary,
             "visits": visits,
         }
 
