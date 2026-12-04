@@ -454,6 +454,23 @@ class TestAppIntegration(unittest.TestCase):
         self.assertEqual(upd.status_code, 200)
         self.assertEqual(upd.get_json()["admin_username"], "chief_admin")
 
+        # After logout, auth status hides admin_username and main login also opens Super Admin window
+        self.client.post("/api/auth/logout")
+        st = self.client.get("/api/auth/status").get_json()
+        self.assertIsNone(st["admin_username"])
+        self.assertFalse(st["is_super_admin"])
+
+        # Bad password on main login does not reveal admin existence
+        bad_main = self.client.post("/api/auth/login", json={"email": "chief_admin", "password": "wrong"})
+        self.assertEqual(bad_main.status_code, 401)
+        self.assertEqual(bad_main.get_json()["error"], "Invalid email or password.")
+
+        # Valid Super Admin creds on main login signs into Super Admin directly
+        ok_main = self.client.post("/api/auth/login", json={"email": "chief_admin", "password": "NewOwnerPass123"})
+        self.assertEqual(ok_main.status_code, 200)
+        self.assertTrue(ok_main.get_json()["is_super_admin"])
+        self.assertEqual(self.client.get("/api/admin/overview").status_code, 200)
+
     def test_login_enhancements_lockout_recovery_profile_and_admin_reset(self):
         # Confirm password mismatch rejected
         bad_reg = self.client.post(

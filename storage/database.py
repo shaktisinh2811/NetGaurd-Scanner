@@ -351,6 +351,8 @@ class Database:
         ans_hash = self._hash_passcode(clean_answer) if clean_answer else ""
         now = datetime.now(timezone.utc).isoformat()
         with self._session() as conn:
+            if self.is_super_admin_username(clean_email):
+                raise ValueError("This email address is reserved.")
             existing = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
             if existing is not None:
                 raise ValueError("An account with this email already exists.")
@@ -575,6 +577,14 @@ class Database:
         return self.get_user(user_id)
 
     # Super Admin Credentials & Visitor / User Tracking
+    def is_super_admin_username(self, username: str) -> bool:
+        """Return True when username matches the configured Super Admin username."""
+        s = self.get_settings(include_secrets=True)
+        stored_user = str(s.get("super_admin_username") or "")
+        if not stored_user:
+            return False
+        return hmac.compare_digest((username or "").strip().lower(), stored_user.lower())
+
     def has_super_admin(self) -> bool:
         """Return True if a Super Admin username and password hash are configured."""
         s = self.get_settings(include_secrets=True)
@@ -593,7 +603,12 @@ class Database:
 
         pw_hash = self._hash_passcode(raw_pw)
         with self._session() as conn:
-            for k, v in (("super_admin_username", clean_user), ("super_admin_hash", pw_hash)):
+            for k, v in (
+                ("super_admin_username", clean_user),
+                ("super_admin_hash", pw_hash),
+                ("admin_failed_attempts", 0),
+                ("admin_locked_until", 0),
+            ):
                 conn.execute(
                     "INSERT INTO settings (key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",

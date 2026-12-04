@@ -1785,7 +1785,7 @@ function initEvents() {
     welcomeScreen.classList.add("hidden");
     const auth = await checkAuthStatus();
     if (auth.is_super_admin) {
-      openWorkspace();
+      openWorkspace("admin");
     } else if (!auth.has_users) {
       showAuthScreen("register");
     } else if (!auth.user) {
@@ -2055,10 +2055,23 @@ function initEvents() {
         method: "POST",
         body: JSON.stringify({ email, password, remember }),
       });
-      saveRememberedEmail(email, remember);
       document.getElementById("login-password").value = "";
       document.getElementById("auth-lockout-banner").classList.add("hidden");
+      if (res.is_super_admin) {
+        document.getElementById("login-email").value = "";
+        state.currentUser = null;
+        state.isSuperAdmin = true;
+        state.adminUsername = res.admin_username;
+        state.authenticated = true;
+        updateSidebarUser(null);
+        openWorkspace("admin");
+        showToast(`Signed in as Super Admin (${res.admin_username}).`, "success");
+        return;
+      }
+      saveRememberedEmail(email, remember);
       state.currentUser = res.user || null;
+      state.isSuperAdmin = false;
+      state.adminUsername = null;
       state.authenticated = true;
       updateSidebarUser(state.currentUser);
       openWorkspace();

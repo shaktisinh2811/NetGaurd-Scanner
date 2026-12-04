@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='12') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='13') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
@@ -62,7 +62,7 @@
       <form id="login-form" class="stack-form auth-form">
         <div class="form-group">
           <label for="login-email">Email Address</label>
-          <input id="login-email" type="email" placeholder="you@example.com" autocomplete="email" required />
+          <input id="login-email" type="text" placeholder="you@example.com" autocomplete="username" required />
         </div>
         <div class="form-group">
           <label for="login-password">Password</label>
@@ -1187,6 +1187,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='12') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='13') }}"></script>
 </body>
 </html>

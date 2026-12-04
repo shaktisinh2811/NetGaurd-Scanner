@@ -187,38 +187,50 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         if "email" in data or "password" in data:
             email = str(data.get("email", "")).strip().lower()
             password = str(data.get("password", ""))
+            remember = bool(data.get("remember", False))
+
+            if db.is_super_admin_username(email):
+                try:
+                    verified_user = db.authenticate_super_admin(email, password, enforce_lockout=True)
+                except AccountLockedError as exc:
+                    db.add_log("WARN", "ADMIN_LOCKED", f"Super Admin lockout triggered for '{email}'")
+                    _log_visit("ADMIN_LOCKED", user_email=email, details=str(exc))
+                    return jsonify({"error": str(exc), "locked_seconds": exc.retry_after}), 429
+
+                if verified_user is None:
+                    db.add_log("WARN", "ADMIN_AUTH_FAILED", f"Failed Super Admin login attempt for '{email}'")
+                    _log_visit("ADMIN_AUTH_FAILED", user_email=email, details="Failed Super Admin login attempt")
+                    return jsonify({"error": "Invalid email or password."}), 401
+
+                session.permanent = remember
+                session.pop("user_id", None)
+                session["is_super_admin"] = True
+                session["authenticated"] = True
+                session["admin_username"] = verified_user
+                db.add_log("INFO", "ADMIN_LOGIN", f"Super Admin '{verified_user}' signed in")
+                _log_visit("ADMIN_LOGIN", user_email=verified_user, details="Super Admin signed in")
+                return jsonify({"authenticated": True, "is_super_admin": True, "admin_username": verified_user})
+
             try:
                 user = db.authenticate_user(email, password)
             except AccountLockedError as exc:
                 db.add_log("WARN", "USER_LOCKED", f"Brute-force lockout triggered for '{email}'")
-                db.record_visit(
-                    event="USER_LOCKED",
-                    visitor_ip=_visitor_ip(),
-                    user_email=email,
-                    user_agent=request.headers.get("User-Agent", ""),
-                    details=str(exc),
-                )
+                _log_visit("USER_LOCKED", user_email=email, details=str(exc))
                 return jsonify({"error": str(exc), "locked_seconds": exc.retry_after}), 429
 
             if user is None:
                 db.add_log("WARN", "AUTH_FAILED", f"Invalid email/password login attempt for '{email}'")
-                db.record_visit(
-                    event="AUTH_FAILED",
-                    visitor_ip=_visitor_ip(),
-                    user_email=email,
-                    user_agent=request.headers.get("User-Agent", ""),
-                    details="Invalid user login attempt",
-                )
+                _log_visit("AUTH_FAILED", user_email=email, details="Invalid user login attempt")
                 return jsonify({"error": "Invalid email or password."}), 401
-            session.permanent = bool(data.get("remember", False))
+            session.permanent = remember
+            session.pop("is_super_admin", None)
+            session.pop("admin_username", None)
             session["user_id"] = user["id"]
             session["authenticated"] = True
             db.add_log("INFO", "USER_LOGIN", f"Signed in as {user['email']}")
-            db.record_visit(
-                event="USER_LOGIN",
-                visitor_ip=_visitor_ip(),
+            _log_visit(
+                "USER_LOGIN",
                 user_email=str(user["email"]),
-                user_agent=request.headers.get("User-Agent", ""),
                 details=f"{user['first_name']} {user['last_name']} signed in",
             )
             return jsonify({"authenticated": True, "user": user})
