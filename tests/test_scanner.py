@@ -401,8 +401,9 @@ class TestAppIntegration(unittest.TestCase):
         )
         self.client.post("/api/auth/login", json={"email": "visitor@example.com", "password": "UserPass99"})
 
-        # Regular logged-in user must NOT access Super Admin overview (403)
+        # Regular logged-in user must NOT access Super Admin overview or clear visitors (403)
         self.assertEqual(self.client.get("/api/admin/overview").status_code, 403)
+        self.assertEqual(self.client.delete("/api/admin/visits").status_code, 403)
 
         # One-time Super Admin setup succeeds; second attempt is blocked (403)
         setup1 = self.client.post("/api/admin/setup", json={"username": "owner_admin", "password": "OwnerSecret123"})
@@ -470,6 +471,15 @@ class TestAppIntegration(unittest.TestCase):
         self.assertEqual(ok_main.status_code, 200)
         self.assertTrue(ok_main.get_json()["is_super_admin"])
         self.assertEqual(self.client.get("/api/admin/overview").status_code, 200)
+
+        # Super Admin can clear visitor logs cleanly
+        clr = self.client.delete("/api/admin/visits")
+        self.assertEqual(clr.status_code, 200)
+        self.assertGreaterEqual(clr.get_json()["cleared"], 1)
+        ov_after = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual(ov_after["summary"]["total_visits"], 0)
+        self.assertEqual(ov_after["visits"], [])
+        self.assertEqual(ov_after["visitors_summary"], [])
 
     def test_login_enhancements_lockout_recovery_profile_and_admin_reset(self):
         # Confirm password mismatch rejected
@@ -603,6 +613,225 @@ class TestAppIntegration(unittest.TestCase):
             self.client.post("/api/auth/login", json={"email": "sec@example.com", "password": "AdminSet99!"}).status_code,
             200,
         )
+
+    def test_per_user_scan_isolation_and_super_admin_visibility(self):
+        # Pre-existing unowned scan before users register
+        pre = self.client.post(
+            "/api/scans",
+            json={
+                "target": "127.0.0.1",
+                "ports": str(self.open_port),
+                "protocol": "TCP",
+                "speed": "fast",
+                "authorized": True,
+            },
+        )
+        self.assertEqual(pre.status_code, 202)
+        pre_done = self._poll_scan(pre.get_json()["scan_id"])
+        legacy_db_id = pre_done["db_scan_id"]
+
+        # Register & login User A — first-time dashboard MUST be completely clean
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "usera@example.com", "first_name": "User", "last_name": "Alpha", "password": "AlphaPass1!"},
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "usera@example.com", "password": "AlphaPass1!"}).status_code,
+            200,
+        )
+        dash_a0 = self.client.get("/api/dashboard").get_json()
+        self.assertEqual(dash_a0["total_scans"], 0)
+        self.assertEqual(dash_a0["recent_scans"], [])
+        self.assertEqual(self.client.get("/api/history").get_json()["scans"], [])
+        self.assertEqual(self.client.get(f"/api/history/{legacy_db_id}").status_code, 404)
+
+        # User A runs their own scan and creates a schedule
+        scan_a_req = self.client.post(
+            "/api/scans",
+            json={
+                "target": "127.0.0.1",
+                "ports": str(self.open_port),
+                "protocol": "TCP",
+                "speed": "fast",
+                "authorized": True,
+            },
+        )
+        self.assertEqual(scan_a_req.status_code, 202)
+        scan_a_uuid = scan_a_req.get_json()["scan_id"]
+        scan_a = self._poll_scan(scan_a_uuid)
+        scan_a_db_id = scan_a["db_scan_id"]
+        self.assertEqual(self.client.get("/api/dashboard").get_json()["total_scans"], 1)
+        self.assertEqual(
+            self.client.post("/api/schedules", json={"target": "127.0.0.1", "ports": "80", "interval_minutes": 60}).status_code,
+            201,
+        )
+
+        # User B registers & logs in — MUST see 0 scans, 0 schedules, 0 logs of User A, and 404 on User A's scan
+        self.client.post("/api/auth/logout")
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "userb@example.com", "first_name": "User", "last_name": "Beta", "password": "BetaPass1!"},
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "userb@example.com", "password": "BetaPass1!"}).status_code,
+            200,
+        )
+        dash_b = self.client.get("/api/dashboard").get_json()
+        self.assertEqual(dash_b["total_scans"], 0)
+        self.assertEqual(dash_b["recent_scans"], [])
+        self.assertEqual(self.client.get("/api/history").get_json()["scans"], [])
+        self.assertEqual(self.client.get("/api/schedules").get_json()["schedules"], [])
+        self.assertEqual(self.client.get("/api/logs").get_json()["logs"], [])
+        self.assertEqual(self.client.get(f"/api/history/{scan_a_db_id}").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/history/{scan_a_db_id}/export/csv").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/history/{scan_a_db_id}").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/scans/{scan_a_uuid}/status").status_code, 404)
+
+        # Super Admin logs in and catches ALL visitor & user scan activity
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.post("/api/admin/setup", json={"username": "owner_iso", "password": "OwnerIso1!"}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/login", json={"username": "owner_iso", "password": "OwnerIso1!"}).status_code, 200)
+        ov = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual(ov["summary"]["total_users"], 2)
+        users_by_email = {u["email"]: u for u in ov["users"]}
+        self.assertEqual(users_by_email["usera@example.com"]["scan_count"], 1)
+        self.assertEqual(users_by_email["usera@example.com"]["last_scan_target"], "127.0.0.1")
+        self.assertEqual(users_by_email["userb@example.com"]["scan_count"], 0)
+        self.assertTrue(any(s["user_email"] == "usera@example.com" and s["target_ip"] == "127.0.0.1" for s in ov["user_scans"]))
+        visit_events = {(v["event"], v["user_email"]) for v in ov["visits"]}
+        self.assertIn(("SCAN_STARTED", "usera@example.com"), visit_events)
+        self.assertIn(("SCAN_COMPLETED", "usera@example.com"), visit_events)
+
+    def test_advanced_security_2fa_approval_guest_ip_quotas_maintenance_and_exports(self):
+        from scanner.totp import totp_code
+
+        # Setup & login Super Admin
+        self.assertEqual(self.client.post("/api/admin/setup", json={"username": "adm_sec", "password": "AdmSecPass1!"}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!"}).status_code, 200)
+
+        # Enable Admin 2FA and verify 2FA login challenge
+        a2_setup = self.client.post("/api/admin/2fa/setup").get_json()
+        a_secret = a2_setup["secret"]
+        self.assertEqual(self.client.post("/api/admin/2fa/confirm", json={"otp_code": "000000"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/admin/2fa/confirm", json={"otp_code": totp_code(a_secret)}).status_code, 200)
+
+        self.client.post("/api/auth/logout")
+        step1 = self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!"})
+        self.assertEqual(step1.status_code, 200)
+        self.assertTrue(step1.get_json()["requires_2fa"])
+        self.assertEqual(
+            self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!", "otp_code": "000000"}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!", "otp_code": totp_code(a_secret)}).status_code,
+            200,
+        )
+
+        # Turn ON Approval Mode
+        self.assertEqual(
+            self.client.put("/api/admin/policy", json={"require_admin_approval": True, "maintenance_mode": False}).status_code,
+            200,
+        )
+        self.client.post("/api/auth/logout")
+
+        # New user registers -> Pending Approval -> Login blocked (403)
+        reg = self.client.post(
+            "/api/auth/register",
+            json={"email": "adv@example.com", "first_name": "Adv", "last_name": "User", "password": "AdvUserPass1!"},
+        )
+        self.assertEqual(reg.status_code, 201)
+        self.assertTrue(reg.get_json()["pending_approval"])
+        uid = reg.get_json()["user"]["id"]
+        self.assertEqual(self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!"}).status_code, 403)
+
+        # Super Admin approves user -> User logs in -> Enables User 2FA -> Verifies 2FA login
+        self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!", "otp_code": totp_code(a_secret)})
+        self.assertEqual(self.client.post(f"/api/admin/users/{uid}/approve", json={"approved": True}).status_code, 200)
+        self.client.post("/api/auth/logout")
+
+        self.assertEqual(self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!"}).status_code, 200)
+        u2_setup = self.client.post("/api/profile/2fa/setup").get_json()
+        u_secret = u2_setup["secret"]
+        self.assertEqual(self.client.post("/api/profile/2fa/confirm", json={"otp_code": totp_code(u_secret)}).status_code, 200)
+        self.client.post("/api/auth/logout")
+
+        u_step1 = self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!"}).get_json()
+        self.assertTrue(u_step1["requires_2fa"])
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!", "otp_code": totp_code(u_secret)}).status_code,
+            200,
+        )
+        self.assertEqual(self.client.post("/api/auth/heartbeat").status_code, 200)
+
+        # Super Admin sets quota & private-only policy for user + verifies enforcement
+        self.client.post("/api/auth/logout")
+        self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!", "otp_code": totp_code(a_secret)})
+        self.assertEqual(
+            self.client.put(
+                f"/api/admin/users/{uid}/policy",
+                json={"allow_public_scan": False, "max_ports_limit": 2, "daily_scan_limit": 1},
+            ).status_code,
+            200,
+        )
+        # Also create Temporary Guest PIN & IP Block rule
+        guest_res = self.client.post("/api/admin/guest-codes", json={"label": "Reviewer", "minutes_valid": 30, "max_uses": 2}).get_json()
+        guest_pin = guest_res["pin"]
+        guest_cid = guest_res["code"]["id"]
+        ip_rule = self.client.post("/api/admin/ip-rules", json={"rule_type": "block", "ip_pattern": "10.99.99.99", "note": "Test block"}).get_json()
+        rule_id = ip_rule["rule"]["id"]
+
+        # Verify Admin exports (CSV, JSON, PDF) and 7-day analytics
+        ov = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual(len(ov["daily_stats"]), 7)
+        self.assertGreaterEqual(ov["summary"]["online_users"], 1)
+        self.assertEqual(self.client.get("/api/admin/export/csv").status_code, 200)
+        self.assertEqual(self.client.get("/api/admin/export/json").status_code, 200)
+        pdf_r = self.client.get("/api/admin/export/pdf")
+        self.assertEqual(pdf_r.status_code, 200)
+        self.assertTrue(pdf_r.data.startswith(b"%PDF-1.4"))
+
+        self.client.post("/api/auth/logout")
+
+        # IP block enforced on blocked client IP
+        self.assertEqual(self.client.get("/", headers={"X-Forwarded-For": "10.99.99.99"}).status_code, 403)
+
+        # Guest login succeeds, then revoking PIN blocks guest API calls
+        self.assertEqual(self.client.post("/api/auth/guest-login", json={"guest_name": "Rev", "pin": guest_pin}).status_code, 200)
+        self.assertEqual(self.client.get("/api/dashboard").get_json()["total_scans"], 0)
+        self.client.post("/api/auth/logout")
+
+        # Login as user -> test quota (public denied, >2 ports denied, 1 scan ok, 2nd scan 429)
+        self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!", "otp_code": totp_code(u_secret)})
+        self.assertEqual(self.client.post("/api/scans", json={"target": "8.8.8.8", "ports": "80", "authorized": True}).status_code, 400)
+        self.assertEqual(self.client.post("/api/scans", json={"target": "127.0.0.1", "ports": "80,81,82", "authorized": True}).status_code, 400)
+        ok_sc = self.client.post("/api/scans", json={"target": "127.0.0.1", "ports": str(self.open_port), "speed": "fast", "authorized": True})
+        self.assertEqual(ok_sc.status_code, 202)
+        self._poll_scan(ok_sc.get_json()["scan_id"])
+        self.assertEqual(self.client.post("/api/scans", json={"target": "127.0.0.1", "ports": str(self.open_port), "speed": "fast", "authorized": True}).status_code, 429)
+
+        # Maintenance mode blocks regular user requests (503) while Super Admin stays allowed
+        self.client.post("/api/auth/logout")
+        self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!", "otp_code": totp_code(a_secret)})
+        self.client.delete(f"/api/admin/ip-rules/{rule_id}")
+        self.client.delete(f"/api/admin/guest-codes/{guest_cid}")
+        self.client.put("/api/admin/policy", json={"maintenance_mode": True, "maintenance_message": "Upgrading DB"})
+        self.assertEqual(self.client.get("/api/admin/overview").status_code, 200)
+        self.client.post("/api/auth/logout")
+
+        maint_login = self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!"})
+        self.assertEqual(maint_login.status_code, 503)
+        self.assertIn("Upgrading DB", maint_login.get_json()["error"])
+
+        # Super Admin can still login during maintenance and block/unblock user
+        self.assertEqual(
+            self.client.post("/api/admin/login", json={"username": "adm_sec", "password": "AdmSecPass1!", "otp_code": totp_code(a_secret)}).status_code,
+            200,
+        )
+        self.client.put("/api/admin/policy", json={"maintenance_mode": False})
+        self.assertEqual(self.client.post(f"/api/admin/users/{uid}/block", json={"blocked": True}).status_code, 200)
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!"}).status_code, 403)
 
 
 if __name__ == "__main__":

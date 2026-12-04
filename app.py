@@ -34,7 +34,7 @@ from scanner.validator import (
     validate_scan_parameters,
 )
 from storage.database import AccountLockedError, Database
-from storage.exporter import EXPORTERS
+from storage.exporter import ADMIN_EXPORTERS, EXPORTERS
 
 
 def _configure_logging() -> logging.Logger:
@@ -73,6 +73,25 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
 
     @app.before_request
     def enforce_auth():
+        if request.path.startswith("/static/"):
+            return None
+
+        vip = _visitor_ip()
+        is_admin = bool(session.get("is_super_admin", False))
+        is_admin_entry = request.path == "/admin" or request.path in (
+            "/api/admin/status",
+            "/api/admin/setup",
+            "/api/admin/login",
+            "/api/admin/logout",
+        )
+        if not is_admin and not is_admin_entry and not request.path.startswith("/api/admin/"):
+            ip_err = db.check_ip_access(vip)
+            if ip_err:
+                _log_visit("IP_BLOCKED", user_email="", details=ip_err)
+                if request.path.startswith("/api/"):
+                    return jsonify({"error": ip_err}), 403
+                return Response(ip_err, status=403, mimetype="text/plain")
+
         if not request.path.startswith("/api/"):
             return None
         if request.path.startswith("/api/auth/") or request.path in (
@@ -84,20 +103,46 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             return None
 
         if request.path.startswith("/api/admin/"):
-            if not session.get("is_super_admin", False):
-                if session.get("user_id"):
+            if not is_admin:
+                if session.get("user_id") or session.get("guest_code_id"):
                     return jsonify({"error": "Forbidden: Super Admin access required."}), 403
                 return jsonify({"error": "Super Admin login required."}), 401
             return None
 
-        if session.get("is_super_admin", False):
+        if is_admin:
             return None
+
+        settings = db.get_settings()
+        if bool(settings.get("maintenance_mode", False)):
+            return jsonify({
+                "error": str(settings.get("maintenance_message") or "NetGuard is currently under maintenance."),
+                "maintenance_mode": True,
+            }), 503
+
+        guest_cid = session.get("guest_code_id")
+        if guest_cid:
+            if db.is_guest_code_valid(int(guest_cid)):
+                return None
+            session.pop("guest_code_id", None)
+            session.pop("guest_label", None)
+            session.pop("authenticated", None)
+            return jsonify({"error": "Guest access code has expired or was revoked."}), 401
 
         has_users = db.has_users()
         user = db.get_user(session.get("user_id")) if has_users else None
         if has_users and user is None:
             return jsonify({"error": "Authentication required. Please log in with your email and password."}), 401
-        settings = db.get_settings()
+        if user is not None:
+            if user.get("is_blocked"):
+                session.pop("user_id", None)
+                session.pop("authenticated", None)
+                return jsonify({"error": "Your account has been suspended by the Super Admin."}), 403
+            if not user.get("is_approved", True):
+                session.pop("user_id", None)
+                session.pop("authenticated", None)
+                return jsonify({"error": "Your account is pending Super Admin approval."}), 403
+            db.touch_user_seen(int(user["id"]))
+
         if bool(settings.get("auth_enabled", False)) and not session.get("authenticated", False):
             return jsonify({"error": "Authentication required. Please unlock NetGuard with your passcode."}), 401
         return None
@@ -110,7 +155,20 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         user = db.get_user(session.get("user_id"))
         if user:
             return str(user["email"])
+        if session.get("guest_label"):
+            return f"Guest: {session.get('guest_label')}"
         return str(session.get("admin_username") or "")
+
+    def _scoped_user_id():
+        if session.get("is_super_admin", False):
+            return None
+        uid = session.get("user_id")
+        if uid:
+            return int(uid)
+        gcid = session.get("guest_code_id")
+        if gcid:
+            return -int(gcid)
+        return None
 
     def _log_visit(event: str, user_email=None, details: str = "") -> None:
         db.record_visit(
@@ -137,8 +195,18 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         auth_enabled = bool(settings.get("auth_enabled", False))
         has_users = db.has_users()
         is_admin = bool(session.get("is_super_admin", False))
+        guest_cid = session.get("guest_code_id")
+        guest_active = bool(guest_cid and db.is_guest_code_valid(int(guest_cid)))
+        if guest_cid and not guest_active:
+            session.pop("guest_code_id", None)
+            session.pop("guest_label", None)
         user = db.get_user(session.get("user_id")) if has_users else None
+        if user and (user.get("is_blocked") or not user.get("is_approved", True)):
+            session.pop("user_id", None)
+            user = None
         if is_admin:
+            is_authed = True
+        elif guest_active:
             is_authed = True
         elif has_users:
             is_authed = user is not None and ((not auth_enabled) or bool(session.get("authenticated", False)))
@@ -147,15 +215,41 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         return jsonify({
             "has_users": has_users,
             "user": user,
+            "guest": {"label": session.get("guest_label")} if guest_active else None,
             "has_admin": db.has_super_admin(),
             "is_super_admin": is_admin,
             "admin_username": session.get("admin_username") if is_admin else None,
             "auth_enabled": auth_enabled,
             "authenticated": is_authed,
+            "maintenance_mode": bool(settings.get("maintenance_mode", False)),
+            "maintenance_message": str(settings.get("maintenance_message", "")),
+            "require_admin_approval": bool(settings.get("require_admin_approval", False)),
         })
+
+    def _complete_admin_sign_in(verified_user: str, remember: bool, otp_code: str):
+        if db.is_admin_2fa_enabled():
+            if not otp_code:
+                return jsonify({"requires_2fa": True, "account_type": "admin"}), 200
+            if not db.verify_admin_totp(otp_code):
+                db.add_log("WARN", "ADMIN_2FA_FAILED", f"Invalid 2FA code for '{verified_user}'")
+                _log_visit("ADMIN_AUTH_FAILED", user_email=verified_user, details="Invalid 2FA code")
+                return jsonify({"error": "Invalid 2FA authenticator code."}), 401
+        session.permanent = remember
+        session.pop("user_id", None)
+        session.pop("guest_code_id", None)
+        session.pop("guest_label", None)
+        session["is_super_admin"] = True
+        session["authenticated"] = True
+        session["admin_username"] = verified_user
+        db.add_log("INFO", "ADMIN_LOGIN", f"Super Admin '{verified_user}' signed in")
+        _log_visit("ADMIN_LOGIN", user_email=verified_user, details="Super Admin signed in")
+        return jsonify({"authenticated": True, "is_super_admin": True, "admin_username": verified_user}), 200
 
     @app.route("/api/auth/register", methods=["POST"])
     def api_auth_register():
+        settings = db.get_settings()
+        if bool(settings.get("maintenance_mode", False)):
+            return jsonify({"error": str(settings.get("maintenance_message") or "Registration paused during maintenance.")}), 503
         data = request.get_json(silent=True) or {}
         password = str(data.get("password", ""))
         if "confirm_password" in data and password != str(data.get("confirm_password", "")):
@@ -169,15 +263,14 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 security_question=str(data.get("security_question", "")),
                 security_answer=str(data.get("security_answer", "")),
             )
-            db.add_log("INFO", "USER_REGISTERED", f"Account created for {user['email']}")
-            db.record_visit(
-                event="USER_REGISTERED",
-                visitor_ip=_visitor_ip(),
+            pending = not bool(user.get("is_approved", True))
+            db.add_log("INFO", "USER_REGISTERED", f"Account created for {user['email']} (pending={pending})")
+            _log_visit(
+                "USER_REGISTERED",
                 user_email=str(user["email"]),
-                user_agent=request.headers.get("User-Agent", ""),
-                details=f"{user['first_name']} {user['last_name']} created account",
+                details=f"{user['first_name']} {user['last_name']} created account" + (" [Pending Approval]" if pending else ""),
             )
-            return jsonify({"created": True, "user": user}), 201
+            return jsonify({"created": True, "pending_approval": pending, "user": user}), 201
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
 
@@ -188,6 +281,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             email = str(data.get("email", "")).strip().lower()
             password = str(data.get("password", ""))
             remember = bool(data.get("remember", False))
+            otp_code = str(data.get("otp_code", "")).strip()
 
             if db.is_super_admin_username(email):
                 try:
@@ -202,14 +296,12 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                     _log_visit("ADMIN_AUTH_FAILED", user_email=email, details="Failed Super Admin login attempt")
                     return jsonify({"error": "Invalid email or password."}), 401
 
-                session.permanent = remember
-                session.pop("user_id", None)
-                session["is_super_admin"] = True
-                session["authenticated"] = True
-                session["admin_username"] = verified_user
-                db.add_log("INFO", "ADMIN_LOGIN", f"Super Admin '{verified_user}' signed in")
-                _log_visit("ADMIN_LOGIN", user_email=verified_user, details="Super Admin signed in")
-                return jsonify({"authenticated": True, "is_super_admin": True, "admin_username": verified_user})
+                resp, code = _complete_admin_sign_in(verified_user, remember, otp_code)
+                return resp, code
+
+            settings = db.get_settings()
+            if bool(settings.get("maintenance_mode", False)):
+                return jsonify({"error": str(settings.get("maintenance_message") or "NetGuard is under maintenance.")}), 503
 
             try:
                 user = db.authenticate_user(email, password)
@@ -217,14 +309,28 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 db.add_log("WARN", "USER_LOCKED", f"Brute-force lockout triggered for '{email}'")
                 _log_visit("USER_LOCKED", user_email=email, details=str(exc))
                 return jsonify({"error": str(exc), "locked_seconds": exc.retry_after}), 429
+            except PermissionError as exc:
+                _log_visit("AUTH_BLOCKED", user_email=email, details=str(exc))
+                return jsonify({"error": str(exc)}), 403
 
             if user is None:
                 db.add_log("WARN", "AUTH_FAILED", f"Invalid email/password login attempt for '{email}'")
                 _log_visit("AUTH_FAILED", user_email=email, details="Invalid user login attempt")
                 return jsonify({"error": "Invalid email or password."}), 401
+
+            if user.get("totp_enabled"):
+                if not otp_code:
+                    return jsonify({"requires_2fa": True, "account_type": "user"}), 200
+                if not db.verify_user_totp(int(user["id"]), otp_code):
+                    _log_visit("AUTH_FAILED", user_email=email, details="Invalid 2FA authenticator code")
+                    return jsonify({"error": "Invalid 2FA authenticator code."}), 401
+                user = db.complete_user_2fa_login(int(user["id"]))
+
             session.permanent = remember
             session.pop("is_super_admin", None)
             session.pop("admin_username", None)
+            session.pop("guest_code_id", None)
+            session.pop("guest_label", None)
             session["user_id"] = user["id"]
             session["authenticated"] = True
             db.add_log("INFO", "USER_LOGIN", f"Signed in as {user['email']}")
@@ -242,6 +348,35 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         session["authenticated"] = True
         db.add_log("INFO", "AUTH_UNLOCKED", "Session unlocked with passcode")
         return jsonify({"authenticated": True})
+
+    @app.route("/api/auth/guest-login", methods=["POST"])
+    def api_auth_guest_login():
+        settings = db.get_settings()
+        if bool(settings.get("maintenance_mode", False)):
+            return jsonify({"error": str(settings.get("maintenance_message") or "NetGuard is under maintenance.")}), 503
+        data = request.get_json(silent=True) or {}
+        pin = str(data.get("pin", "")).strip()
+        guest_name = str(data.get("guest_name", "")).strip()[:40]
+        rec = db.verify_guest_code(pin)
+        if rec is None:
+            _log_visit("AUTH_FAILED", user_email=guest_name or "Guest", details="Invalid or expired guest PIN")
+            return jsonify({"error": "Invalid, expired, or exhausted Guest PIN."}), 401
+        label = guest_name or rec["code_label"]
+        session.pop("user_id", None)
+        session.pop("is_super_admin", None)
+        session.pop("admin_username", None)
+        session["guest_code_id"] = rec["id"]
+        session["guest_label"] = label
+        session["authenticated"] = True
+        _log_visit("GUEST_LOGIN", user_email=f"Guest: {label}", details=f"Signed in with temporary PIN ({rec['code_label']})")
+        return jsonify({"authenticated": True, "guest": {"label": label}})
+
+    @app.route("/api/auth/heartbeat", methods=["POST"])
+    def api_auth_heartbeat():
+        uid = session.get("user_id")
+        if uid:
+            db.touch_user_seen(int(uid))
+        return jsonify({"ok": True})
 
     @app.route("/api/auth/forgot/question", methods=["POST"])
     def api_auth_forgot_question():
@@ -324,6 +459,40 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
 
+    @app.route("/api/profile/2fa/setup", methods=["POST"])
+    def api_profile_2fa_setup():
+        uid = session.get("user_id")
+        if not uid:
+            return jsonify({"error": "Sign in with a user account to configure 2FA."}), 401
+        info = db.begin_user_2fa(int(uid))
+        if not info:
+            return jsonify({"error": "User account not found."}), 404
+        return jsonify(info)
+
+    @app.route("/api/profile/2fa/confirm", methods=["POST"])
+    def api_profile_2fa_confirm():
+        uid = session.get("user_id")
+        if not uid:
+            return jsonify({"error": "Sign in with a user account to confirm 2FA."}), 401
+        data = request.get_json(silent=True) or {}
+        if not db.confirm_user_2fa(int(uid), str(data.get("otp_code", ""))):
+            return jsonify({"error": "Invalid 6-digit authenticator code. Try again."}), 400
+        db.add_log("INFO", "USER_2FA_ENABLED", "Enabled 2FA authenticator protection", user_id=int(uid))
+        return jsonify({"totp_enabled": True, "user": db.get_user(int(uid))})
+
+    @app.route("/api/profile/2fa/disable", methods=["POST"])
+    def api_profile_2fa_disable():
+        uid = session.get("user_id")
+        if not uid:
+            return jsonify({"error": "Sign in with a user account to disable 2FA."}), 401
+        data = request.get_json(silent=True) or {}
+        try:
+            db.disable_user_2fa(int(uid), str(data.get("current_password", "")))
+            db.add_log("INFO", "USER_2FA_DISABLED", "Disabled 2FA authenticator protection", user_id=int(uid))
+            return jsonify({"totp_enabled": False, "user": db.get_user(int(uid))})
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 401
+
     @app.route("/api/auth/logout", methods=["POST"])
     def api_auth_logout():
         actor = _current_actor()
@@ -338,6 +507,8 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         session.pop("authenticated", None)
         session.pop("is_super_admin", None)
         session.pop("admin_username", None)
+        session.pop("guest_code_id", None)
+        session.pop("guest_label", None)
         return jsonify({"authenticated": False})
 
     # Super Admin Endpoints (Owner Only)
@@ -348,6 +519,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             "has_admin": db.has_super_admin(),
             "is_super_admin": is_admin,
             "admin_username": session.get("admin_username") if is_admin else None,
+            "admin_totp_enabled": db.is_admin_2fa_enabled() if is_admin else False,
         })
 
     @app.route("/api/admin/setup", methods=["POST"])
@@ -361,13 +533,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 allow_overwrite=False,
             )
             db.add_log("INFO", "ADMIN_SETUP", f"Super Admin account '{admin_user}' configured")
-            db.record_visit(
-                event="ADMIN_SETUP",
-                visitor_ip=_visitor_ip(),
-                user_email=admin_user,
-                user_agent=request.headers.get("User-Agent", ""),
-                details="Initial Super Admin configured",
-            )
+            _log_visit("ADMIN_SETUP", user_email=admin_user, details="Initial Super Admin configured")
             return jsonify({"created": True, "username": admin_user}), 201
         except PermissionError as exc:
             return jsonify({"error": str(exc)}), 403
@@ -379,43 +545,21 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         data = request.get_json(silent=True) or {}
         username = str(data.get("username", ""))
         password = str(data.get("password", ""))
+        otp_code = str(data.get("otp_code", "")).strip()
         try:
             verified_user = db.authenticate_super_admin(username, password, enforce_lockout=True)
         except AccountLockedError as exc:
             db.add_log("WARN", "ADMIN_LOCKED", f"Super Admin lockout triggered for '{username}'")
-            db.record_visit(
-                event="ADMIN_LOCKED",
-                visitor_ip=_visitor_ip(),
-                user_email=username,
-                user_agent=request.headers.get("User-Agent", ""),
-                details=str(exc),
-            )
+            _log_visit("ADMIN_LOCKED", user_email=username, details=str(exc))
             return jsonify({"error": str(exc), "locked_seconds": exc.retry_after}), 429
 
         if verified_user is None:
             db.add_log("WARN", "ADMIN_AUTH_FAILED", f"Failed Super Admin login for '{username}'")
-            db.record_visit(
-                event="ADMIN_AUTH_FAILED",
-                visitor_ip=_visitor_ip(),
-                user_email=username,
-                user_agent=request.headers.get("User-Agent", ""),
-                details="Failed Super Admin login attempt",
-            )
+            _log_visit("ADMIN_AUTH_FAILED", user_email=username, details="Failed Super Admin login attempt")
             return jsonify({"error": "Invalid Super Admin username or password."}), 401
 
-        session.permanent = bool(data.get("remember", False))
-        session["is_super_admin"] = True
-        session["authenticated"] = True
-        session["admin_username"] = verified_user
-        db.add_log("INFO", "ADMIN_LOGIN", f"Super Admin '{verified_user}' signed in")
-        db.record_visit(
-            event="ADMIN_LOGIN",
-            visitor_ip=_visitor_ip(),
-            user_email=verified_user,
-            user_agent=request.headers.get("User-Agent", ""),
-            details="Super Admin signed in",
-        )
-        return jsonify({"is_super_admin": True, "admin_username": verified_user})
+        resp, code = _complete_admin_sign_in(verified_user, bool(data.get("remember", False)), otp_code)
+        return resp, code
 
     @app.route("/api/admin/logout", methods=["POST"])
     def api_admin_logout():
@@ -453,6 +597,148 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         )
         return jsonify({"reset": True, "user": updated})
 
+    @app.route("/api/admin/visits", methods=["DELETE"])
+    def api_admin_clear_visits():
+        count = db.clear_visit_logs()
+        db.add_log("INFO", "ADMIN_VISITS_CLEARED", f"Super Admin cleared {count} visitor log(s)")
+        return jsonify({"cleared": count})
+
+    @app.route("/api/admin/users/<int:user_id>/approve", methods=["POST"])
+    def api_admin_approve_user(user_id: int):
+        data = request.get_json(silent=True) or {}
+        approved = bool(data.get("approved", True))
+        updated = db.set_user_approval(user_id, approved)
+        if updated is None:
+            return jsonify({"error": "User not found."}), 404
+        db.add_log("INFO", "ADMIN_USER_APPROVAL", f"User {updated['email']} approved={approved}")
+        _log_visit("ADMIN_USER_APPROVED", user_email=str(updated["email"]), details=f"Account approved={approved}")
+        return jsonify({"user": updated})
+
+    @app.route("/api/admin/users/<int:user_id>/block", methods=["POST"])
+    def api_admin_block_user(user_id: int):
+        data = request.get_json(silent=True) or {}
+        blocked = bool(data.get("blocked", True))
+        updated = db.set_user_blocked(user_id, blocked)
+        if updated is None:
+            return jsonify({"error": "User not found."}), 404
+        db.add_log("WARN" if blocked else "INFO", "ADMIN_USER_BLOCK", f"User {updated['email']} blocked={blocked}")
+        _log_visit("ADMIN_USER_BLOCKED" if blocked else "ADMIN_USER_UNBLOCKED", user_email=str(updated["email"]), details=f"Blocked={blocked}")
+        return jsonify({"user": updated})
+
+    @app.route("/api/admin/users/<int:user_id>/unlock", methods=["POST"])
+    def api_admin_unlock_user(user_id: int):
+        updated = db.unlock_user(user_id)
+        if updated is None:
+            return jsonify({"error": "User not found."}), 404
+        db.add_log("INFO", "ADMIN_USER_UNLOCKED", f"Cleared lockout for {updated['email']}")
+        return jsonify({"user": updated})
+
+    @app.route("/api/admin/users/<int:user_id>/policy", methods=["PUT"])
+    def api_admin_user_policy(user_id: int):
+        data = request.get_json(silent=True) or {}
+        try:
+            updated = db.update_user_policy(
+                user_id=user_id,
+                allow_public_scan=bool(data.get("allow_public_scan", True)),
+                max_ports_limit=int(data.get("max_ports_limit", 0) or 0),
+                daily_scan_limit=int(data.get("daily_scan_limit", 0) or 0),
+            )
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": f"Invalid quota values: {exc}"}), 400
+        if updated is None:
+            return jsonify({"error": "User not found."}), 404
+        db.add_log("INFO", "ADMIN_USER_POLICY", f"Updated scan policy for {updated['email']}")
+        return jsonify({"user": updated})
+
+    @app.route("/api/admin/policy", methods=["PUT"])
+    def api_admin_policy():
+        data = request.get_json(silent=True) or {}
+        policy = db.update_admin_policy(data)
+        db.add_log("INFO", "ADMIN_POLICY_UPDATED", "Updated global approval & maintenance settings")
+        return jsonify({"policy": policy})
+
+    @app.route("/api/admin/2fa/setup", methods=["POST"])
+    def api_admin_2fa_setup():
+        return jsonify(db.begin_admin_2fa())
+
+    @app.route("/api/admin/2fa/confirm", methods=["POST"])
+    def api_admin_2fa_confirm():
+        data = request.get_json(silent=True) or {}
+        if not db.confirm_admin_2fa(str(data.get("otp_code", ""))):
+            return jsonify({"error": "Invalid 6-digit authenticator code."}), 400
+        db.add_log("INFO", "ADMIN_2FA_ENABLED", "Super Admin enabled 2FA")
+        return jsonify({"admin_totp_enabled": True})
+
+    @app.route("/api/admin/2fa/disable", methods=["POST"])
+    def api_admin_2fa_disable():
+        data = request.get_json(silent=True) or {}
+        try:
+            db.disable_admin_2fa(str(data.get("current_password", "")))
+            db.add_log("INFO", "ADMIN_2FA_DISABLED", "Super Admin disabled 2FA")
+            return jsonify({"admin_totp_enabled": False})
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 401
+
+    @app.route("/api/admin/ip-rules", methods=["GET", "POST"])
+    def api_admin_ip_rules():
+        if request.method == "GET":
+            return jsonify({"ip_rules": db.list_ip_rules()})
+        data = request.get_json(silent=True) or {}
+        try:
+            rule = db.add_ip_rule(
+                ip_pattern=str(data.get("ip_pattern", "")),
+                rule_type=str(data.get("rule_type", "block")),
+                note=str(data.get("note", "")),
+            )
+            db.add_log("INFO", "ADMIN_IP_RULE_ADDED", f"Added {rule['rule_type']} rule for {rule['ip_pattern']}")
+            return jsonify({"rule": rule}), 201
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.route("/api/admin/ip-rules/<int:rule_id>", methods=["DELETE"])
+    def api_admin_delete_ip_rule(rule_id: int):
+        if not db.delete_ip_rule(rule_id):
+            return jsonify({"error": "IP rule not found."}), 404
+        db.add_log("INFO", "ADMIN_IP_RULE_DELETED", f"Deleted IP rule #{rule_id}")
+        return jsonify({"deleted": True, "id": rule_id})
+
+    @app.route("/api/admin/guest-codes", methods=["GET", "POST"])
+    def api_admin_guest_codes():
+        if request.method == "GET":
+            return jsonify({"guest_codes": db.list_guest_codes()})
+        data = request.get_json(silent=True) or {}
+        try:
+            created = db.create_guest_code(
+                label=str(data.get("label", "Temporary Guest")),
+                minutes_valid=int(data.get("minutes_valid", 60) or 60),
+                max_uses=int(data.get("max_uses", 5) or 5),
+            )
+            db.add_log("INFO", "ADMIN_GUEST_PIN_CREATED", f"Created temporary guest code '{created['code']['code_label']}'")
+            return jsonify(created), 201
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": f"Invalid guest PIN parameters: {exc}"}), 400
+
+    @app.route("/api/admin/guest-codes/<int:code_id>", methods=["DELETE"])
+    def api_admin_delete_guest_code(code_id: int):
+        if not db.delete_guest_code(code_id):
+            return jsonify({"error": "Guest code not found."}), 404
+        db.add_log("INFO", "ADMIN_GUEST_PIN_REVOKED", f"Revoked guest code #{code_id}")
+        return jsonify({"deleted": True, "id": code_id})
+
+    @app.route("/api/admin/export/<fmt>", methods=["GET"])
+    def api_admin_export(fmt: str):
+        fmt_key = fmt.strip().lower()
+        if fmt_key not in ADMIN_EXPORTERS:
+            return jsonify({"error": "Unsupported format. Use csv, json, or pdf."}), 400
+        overview = db.get_admin_overview()
+        payload, mime_type, filename = ADMIN_EXPORTERS[fmt_key](overview)
+        db.add_log("INFO", "ADMIN_AUDIT_EXPORTED", f"Exported Super Admin audit as {fmt_key.upper()}")
+        return Response(
+            payload,
+            mimetype=mime_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     @app.route("/api/admin/credentials", methods=["POST"])
     def api_admin_update_credentials():
         data = request.get_json(silent=True) or {}
@@ -485,9 +771,18 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
 
     @app.route("/api/dashboard", methods=["GET"])
     def api_dashboard():
-        """Return dashboard summary KPIs and recent scans."""
-        stats = db.get_dashboard_stats()
-        stats["active_scans"] = scan_manager.active_count()
+        """Return dashboard summary KPIs and recent scans scoped to active user."""
+        uid = _scoped_user_id()
+        stats = db.get_dashboard_stats(user_id=uid)
+        if uid is None:
+            stats["active_scans"] = scan_manager.active_count()
+        else:
+            with scan_manager._lock:
+                stats["active_scans"] = sum(
+                    1
+                    for j in scan_manager._jobs.values()
+                    if j.status == "running" and j.owner_user_id == uid
+                )
         return jsonify(stats)
 
     @app.route("/api/my-ip", methods=["GET"])
@@ -532,17 +827,46 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 restrict_private_only=bool(settings.get("restrict_private_only", False)),
             )
             return jsonify({"valid": True, "target": info})
+        except PermissionError as exc:
+            db.add_log("WARN", "SCAN_QUOTA_EXCEEDED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
+            return jsonify({"error": str(exc)}), 429
         except ValidationError as exc:
             return jsonify({"valid": False, "error": str(exc)}), 400
 
-    def _launch_scan_job(target_raw: str, port_spec: str, protocol: object, note: str, speed: str, timeout: object, max_workers: object) -> ScanJob:
+    def _launch_scan_job(
+        target_raw: str,
+        port_spec: str,
+        protocol: object,
+        note: str,
+        speed: str,
+        timeout: object,
+        max_workers: object,
+        owner_uid=None,
+        actor_email: str = "",
+        visitor_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> ScanJob:
         settings = db.get_settings()
         configured_cap = min(int(settings.get("max_workers", MAX_WORKERS_LIMIT)), MAX_WORKERS_LIMIT)
+        restrict_priv = bool(settings.get("restrict_private_only", False))
+        ports = parse_ports(port_spec)
+
+        if owner_uid is not None and int(owner_uid) > 0:
+            owner_user = db.get_user(int(owner_uid))
+            if owner_user:
+                if not owner_user.get("allow_public_scan", True):
+                    restrict_priv = True
+                max_p = int(owner_user.get("max_ports_limit") or 0)
+                if max_p > 0 and len(ports) > max_p:
+                    raise ValidationError(f"Your account policy limits scans to {max_p} port(s) per scan.")
+                daily_lim = int(owner_user.get("daily_scan_limit") or 0)
+                if daily_lim > 0 and db.get_user_daily_scan_count(int(owner_uid)) >= daily_lim:
+                    raise PermissionError(f"Daily scan quota reached ({daily_lim} scan(s)/day).")
+
         target_info = resolve_target(
             target_raw,
-            restrict_private_only=bool(settings.get("restrict_private_only", False)),
+            restrict_private_only=restrict_priv,
         )
-        ports = parse_ports(port_spec)
         proto_key = validate_protocol(protocol)
         speed_key, resolved_timeout, resolved_workers = validate_scan_parameters(
             speed=speed,
@@ -556,12 +880,20 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
 
         def handle_complete(snap: Dict[str, object]):
             try:
-                db_id = db.save_scan(snap)
+                db_id = db.save_scan(snap, user_id=owner_uid)
                 db.add_log(
                     "INFO",
                     "SCAN_FINISHED",
                     f"Scan #{db_id} ({snap['target_ip']}) {snap['status']} in {snap['duration_sec']}s "
                     f"[Open={snap['open_count']}, Closed={snap['closed_count']}, Filtered={snap['filtered_count']}]",
+                    user_id=owner_uid,
+                )
+                db.record_visit(
+                    event="SCAN_COMPLETED",
+                    visitor_ip=visitor_ip,
+                    user_email=actor_email,
+                    user_agent=user_agent,
+                    details=f"Target {snap['target_ip']} ({port_spec}) · {snap['open_count']} open ({snap['status']})",
                 )
                 logger.info(
                     "Completed scan %s -> db #%s target=%s status=%s open=%s",
@@ -581,6 +913,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             speed=speed_key,
             timeout=resolved_timeout,
             max_workers=resolved_workers,
+            owner_user_id=owner_uid,
             on_complete=handle_complete,
         )
         scan_manager.register(job)
@@ -590,6 +923,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             "SCAN_STARTED",
             f"Started {speed_key} {proto_key} [{scope}] scan on {target_info['target_ip']} ({target_info['hostname']}) "
             f"for {len(ports)} port(s)",
+            user_id=owner_uid,
         )
         logger.info("Started scan %s on %s (%d ports)", job.scan_id, target_info["target_ip"], len(ports))
         return job
@@ -606,6 +940,10 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         settings = db.get_settings()
         target_raw = str(data.get("target", "")).strip()
         port_spec = str(data.get("ports", settings.get("default_port_range", "80"))).strip()
+        uid = _scoped_user_id()
+        actor = _current_actor()
+        vip = _visitor_ip()
+        ua = request.headers.get("User-Agent", "")
         try:
             job = _launch_scan_job(
                 target_raw=target_raw,
@@ -615,11 +953,18 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 speed=str(data.get("speed", "normal")),
                 timeout=data.get("timeout", settings.get("default_timeout")),
                 max_workers=data.get("max_workers"),
+                owner_uid=uid,
+                actor_email=actor,
+                visitor_ip=vip,
+                user_agent=ua,
             )
             _log_visit("SCAN_STARTED", details=f"Scanned {job.target_ip} ({port_spec})")
             return jsonify(job.snapshot()), 202
+        except PermissionError as exc:
+            db.add_log("WARN", "SCAN_QUOTA_EXCEEDED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
+            return jsonify({"error": str(exc)}), 429
         except ValidationError as exc:
-            db.add_log("WARN", "SCAN_REJECTED", f"Target='{target_raw}' Reason={exc}")
+            db.add_log("WARN", "SCAN_REJECTED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
             logger.warning("Rejected scan request for '%s': %s", target_raw, exc)
             return jsonify({"error": str(exc)}), 400
 
@@ -642,6 +987,10 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
 
         settings = db.get_settings()
         port_spec = str(data.get("ports", settings.get("default_port_range", "80"))).strip()
+        uid = _scoped_user_id()
+        actor = _current_actor()
+        vip = _visitor_ip()
+        ua = request.headers.get("User-Agent", "")
         jobs = []
         errors = []
         for target_raw in raw_targets:
@@ -654,9 +1003,14 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                     speed=str(data.get("speed", "normal")),
                     timeout=data.get("timeout", settings.get("default_timeout")),
                     max_workers=data.get("max_workers"),
+                    owner_uid=uid,
+                    actor_email=actor,
+                    visitor_ip=vip,
+                    user_agent=ua,
                 )
+                _log_visit("SCAN_STARTED", details=f"Batch scanned {job.target_ip} ({port_spec})")
                 jobs.append(job.snapshot())
-            except ValidationError as exc:
+            except (ValidationError, PermissionError) as exc:
                 errors.append({"target": str(target_raw), "error": str(exc)})
 
         if not jobs:
@@ -667,7 +1021,8 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     def api_scan_status(scan_id: str):
         """Poll live progress of an in-memory scan job."""
         job = scan_manager.get(scan_id)
-        if job is None:
+        uid = _scoped_user_id()
+        if job is None or (uid is not None and job.owner_user_id != uid):
             return jsonify({"error": "Active scan job not found."}), 404
         include_results = request.args.get("include_results", "0") == "1"
         return jsonify(job.snapshot(include_results=include_results))
@@ -675,22 +1030,24 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     @app.route("/api/scans/<scan_id>/stop", methods=["POST"])
     def api_stop_scan(scan_id: str):
         """Stop an active scan gracefully."""
-        job = scan_manager.stop(scan_id)
-        if job is None:
+        job = scan_manager.get(scan_id)
+        uid = _scoped_user_id()
+        if job is None or (uid is not None and job.owner_user_id != uid):
             return jsonify({"error": "Scan job not found."}), 404
-        db.add_log("INFO", "SCAN_STOPPED", f"User requested stop for scan {scan_id}")
+        scan_manager.stop(scan_id)
+        db.add_log("INFO", "SCAN_STOPPED", f"User requested stop for scan {scan_id}", user_id=uid)
         logger.info("Stop requested for scan %s", scan_id)
         return jsonify(job.snapshot())
 
     @app.route("/api/history", methods=["GET"])
     def api_history():
-        """List saved scans from SQLite."""
-        return jsonify({"scans": db.list_scans(limit=200)})
+        """List saved scans from SQLite scoped to active user."""
+        return jsonify({"scans": db.list_scans(limit=200, user_id=_scoped_user_id())})
 
     @app.route("/api/history/<int:db_scan_id>", methods=["GET"])
     def api_history_detail(db_scan_id: int):
         """Return full saved scan details, ports, and security insights."""
-        scan = db.get_scan(db_scan_id)
+        scan = db.get_scan(db_scan_id, user_id=_scoped_user_id())
         if scan is None:
             return jsonify({"error": "Scan record not found."}), 404
         return jsonify(scan)
@@ -698,10 +1055,11 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     @app.route("/api/history/<int:db_scan_id>", methods=["DELETE"])
     def api_delete_scan(db_scan_id: int):
         """Delete a single saved scan record."""
-        deleted = db.delete_scan(db_scan_id)
+        uid = _scoped_user_id()
+        deleted = db.delete_scan(db_scan_id, user_id=uid)
         if not deleted:
             return jsonify({"error": "Scan record not found."}), 404
-        db.add_log("INFO", "HISTORY_DELETED", f"Deleted scan record #{db_scan_id}")
+        db.add_log("INFO", "HISTORY_DELETED", f"Deleted scan record #{db_scan_id}", user_id=uid)
         return jsonify({"deleted": True, "id": db_scan_id})
 
     @app.route("/api/history/<int:db_scan_id>/note", methods=["PATCH"])
@@ -709,7 +1067,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         """Update custom label/note on a saved scan."""
         data = request.get_json(silent=True) or {}
         note = str(data.get("note", ""))
-        if not db.update_scan_note(db_scan_id, note):
+        if not db.update_scan_note(db_scan_id, note, user_id=_scoped_user_id()):
             return jsonify({"error": "Scan record not found."}), 404
         return jsonify({"updated": True, "id": db_scan_id, "note": note.strip()[:160]})
 
@@ -720,7 +1078,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         target_id = request.args.get("target", type=int)
         if not base_id or not target_id:
             return jsonify({"error": "Provide both 'base' and 'target' scan IDs."}), 400
-        diff = db.compare_scans(base_id, target_id)
+        diff = db.compare_scans(base_id, target_id, user_id=_scoped_user_id())
         if diff is None:
             return jsonify({"error": "One or both selected scan records were not found."}), 404
         return jsonify(diff)
@@ -739,6 +1097,9 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             )
             _log_visit("DISCOVERY_RUN", details=f"Discovered {result['subnet']} ({result['online_count']} host(s))")
             return jsonify(result)
+        except PermissionError as exc:
+            db.add_log("WARN", "SCAN_QUOTA_EXCEEDED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
+            return jsonify({"error": str(exc)}), 429
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
 
@@ -750,8 +1111,9 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     @app.route("/api/schedules", methods=["GET", "POST"])
     def api_schedules():
         """List or create recurring port monitoring schedules."""
+        uid = _scoped_user_id()
         if request.method == "GET":
-            return jsonify({"schedules": db.list_schedules()})
+            return jsonify({"schedules": db.list_schedules(user_id=uid)})
 
         data = request.get_json(silent=True) or {}
         target = str(data.get("target", "")).strip()
@@ -779,24 +1141,29 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 max_timeout=MAX_TIMEOUT_SEC,
                 max_workers_limit=MAX_WORKERS_LIMIT,
             )
+        except PermissionError as exc:
+            db.add_log("WARN", "SCAN_QUOTA_EXCEEDED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
+            return jsonify({"error": str(exc)}), 429
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
 
-        sched = db.create_schedule(target, port_spec, proto_key, speed_key, interval)
-        db.add_log("INFO", "SCHEDULE_CREATED", f"Schedule #{sched['id']} for {target} every {interval}m")
+        sched = db.create_schedule(target, port_spec, proto_key, speed_key, interval, user_id=uid)
+        db.add_log("INFO", "SCHEDULE_CREATED", f"Schedule #{sched['id']} for {target} every {interval}m", user_id=uid)
+        _log_visit("SCHEDULE_CREATED", details=f"Created monitor schedule for {target} ({port_spec})")
         return jsonify(sched), 201
 
     @app.route("/api/schedules/<int:sched_id>", methods=["PATCH", "DELETE"])
     def api_schedule_item(sched_id: int):
         """Enable/disable or delete a monitoring schedule."""
+        uid = _scoped_user_id()
         if request.method == "DELETE":
-            if not db.delete_schedule(sched_id):
+            if not db.delete_schedule(sched_id, user_id=uid):
                 return jsonify({"error": "Schedule not found."}), 404
-            db.add_log("INFO", "SCHEDULE_DELETED", f"Deleted schedule #{sched_id}")
+            db.add_log("INFO", "SCHEDULE_DELETED", f"Deleted schedule #{sched_id}", user_id=uid)
             return jsonify({"deleted": True, "id": sched_id})
 
         data = request.get_json(silent=True) or {}
-        updated = db.update_schedule(sched_id, bool(data.get("enabled", True)))
+        updated = db.update_schedule(sched_id, bool(data.get("enabled", True)), user_id=uid)
         if updated is None:
             return jsonify({"error": "Schedule not found."}), 404
         return jsonify(updated)
@@ -804,7 +1171,8 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     @app.route("/api/schedules/<int:sched_id>/run", methods=["POST"])
     def api_schedule_run_now(sched_id: int):
         """Trigger a scheduled scan immediately."""
-        sched = db.get_schedule(sched_id)
+        uid = _scoped_user_id()
+        sched = db.get_schedule(sched_id, user_id=uid)
         if sched is None:
             return jsonify({"error": "Schedule not found."}), 404
         job = scheduler.trigger_schedule(sched)
@@ -814,9 +1182,10 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
 
     @app.route("/api/history", methods=["DELETE"])
     def api_clear_history():
-        """Clear all saved scan records."""
-        count = db.clear_history()
-        db.add_log("INFO", "HISTORY_CLEARED", f"Cleared {count} scan record(s) from history")
+        """Clear saved scan records scoped to active user."""
+        uid = _scoped_user_id()
+        count = db.clear_history(user_id=uid)
+        db.add_log("INFO", "HISTORY_CLEARED", f"Cleared {count} scan record(s) from history", user_id=uid)
         return jsonify({"cleared": count})
 
     @app.route("/api/history/<int:db_scan_id>/export/<fmt>", methods=["GET"])
@@ -825,12 +1194,13 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         fmt_key = fmt.strip().lower()
         if fmt_key not in EXPORTERS:
             return jsonify({"error": "Unsupported export format. Use csv, txt, json, or pdf."}), 400
-        scan = db.get_scan(db_scan_id)
+        uid = _scoped_user_id()
+        scan = db.get_scan(db_scan_id, user_id=uid)
         if scan is None:
             return jsonify({"error": "Scan record not found."}), 404
 
         payload, mime_type, filename = EXPORTERS[fmt_key](scan)
-        db.add_log("INFO", "EXPORT", f"Exported scan #{db_scan_id} as {fmt_key.upper()}")
+        db.add_log("INFO", "EXPORT", f"Exported scan #{db_scan_id} as {fmt_key.upper()}", user_id=uid)
         return Response(
             payload,
             mimetype=mime_type,
@@ -845,7 +1215,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         payload = request.get_json(silent=True) or {}
         try:
             updated = db.update_settings(payload)
-            db.add_log("INFO", "SETTINGS_UPDATED", "Updated scanner configuration settings")
+            db.add_log("INFO", "SETTINGS_UPDATED", "Updated scanner configuration settings", user_id=_scoped_user_id())
             return jsonify(updated)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -853,13 +1223,13 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     @app.route("/api/logs", methods=["GET"])
     def api_logs():
         """Return recent scan and security policy activity logs."""
-        return jsonify({"logs": db.get_logs(limit=60)})
+        return jsonify({"logs": db.get_logs(limit=60, user_id=_scoped_user_id())})
 
     @app.route("/api/alerts/recent", methods=["GET"])
     def api_recent_alerts():
         """Return recent MONITOR_ALERT entries newer than since_id for live UI alerts."""
         since_id = request.args.get("since_id", default=0, type=int)
-        return jsonify({"alerts": db.get_recent_alerts(since_id=since_id)})
+        return jsonify({"alerts": db.get_recent_alerts(since_id=since_id, user_id=_scoped_user_id())})
 
     @app.route("/api/ip-info", methods=["POST"])
     def api_ip_info():
@@ -873,6 +1243,9 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 restrict_private_only=bool(settings.get("restrict_private_only", False)),
             )
             return jsonify(info)
+        except PermissionError as exc:
+            db.add_log("WARN", "SCAN_QUOTA_EXCEEDED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
+            return jsonify({"error": str(exc)}), 429
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
 
@@ -888,6 +1261,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
                 count=int(data.get("count", 4)),
                 restrict_private_only=bool(settings.get("restrict_private_only", False)),
             )
+            _log_visit("PING_RUN", details=f"Pinged {target}")
             return jsonify(res)
         except (ValidationError, ValueError) as exc:
             return jsonify({"error": str(exc)}), 400
@@ -899,7 +1273,11 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         target = str(data.get("target", "")).strip()
         try:
             res = run_dns_lookup(target)
+            _log_visit("DNS_LOOKUP", details=f"DNS lookup for {target}")
             return jsonify(res)
+        except PermissionError as exc:
+            db.add_log("WARN", "SCAN_QUOTA_EXCEEDED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
+            return jsonify({"error": str(exc)}), 429
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
 

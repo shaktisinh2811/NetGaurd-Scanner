@@ -364,9 +364,11 @@ class ScanJob:
         max_workers: int,
         protocol: str = "TCP",
         note: str = "",
+        owner_user_id: Optional[int] = None,
         on_complete: Optional[Callable[[Dict[str, object]], Optional[int]]] = None,
     ) -> None:
         self.scan_id = str(uuid.uuid4())
+        self.owner_user_id = owner_user_id
         self.input_target = str(target_info["input_target"])
         self.target_ip = str(target_info["target_ip"])
         self.hostname = str(target_info["hostname"])

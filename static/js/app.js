@@ -13,14 +13,20 @@ const state = {
   authEnabled: false,
   hasUsers: false,
   currentUser: null,
+  currentGuest: null,
   hasAdmin: false,
   isSuperAdmin: false,
   adminUsername: null,
   authenticated: true,
+  maintenanceMode: false,
+  maintenanceMessage: "",
   userLockTimer: null,
   adminLockTimer: null,
   adminCache: null,
   adminRefreshTimer: null,
+  heartbeatTimer: null,
+  lastKnownUsersCount: null,
+  lastKnownAlertId: 0,
 };
 
 const VIEW_META = {
@@ -267,6 +273,7 @@ function showAuthScreen(mode = "login", prefillEmail = "") {
   const loginForm = document.getElementById("login-form");
   const regForm = document.getElementById("register-form");
   const forgotForm = document.getElementById("forgot-form");
+  const guestForm = document.getElementById("guest-pin-form");
   const badge = document.getElementById("auth-badge");
   const title = document.getElementById("auth-title");
   const sub = document.getElementById("auth-subtitle");
@@ -274,6 +281,13 @@ function showAuthScreen(mode = "login", prefillEmail = "") {
   loginForm.classList.add("hidden");
   regForm.classList.add("hidden");
   forgotForm.classList.add("hidden");
+  if (guestForm) guestForm.classList.add("hidden");
+
+  const maintBanner = document.getElementById("auth-maintenance-banner");
+  if (maintBanner) {
+    maintBanner.textContent = state.maintenanceMessage || "NetGuard is currently in maintenance mode.";
+    maintBanner.classList.toggle("hidden", !state.maintenanceMode);
+  }
 
   if (mode === "register") {
     regForm.classList.remove("hidden");
@@ -289,8 +303,16 @@ function showAuthScreen(mode = "login", prefillEmail = "") {
     if (prefillEmail) {
       document.getElementById("forgot-email").value = prefillEmail;
     }
+  } else if (mode === "guest") {
+    if (guestForm) guestForm.classList.remove("hidden");
+    badge.textContent = "Temporary Access";
+    title.textContent = "Guest PIN Sign In";
+    sub.textContent = "Enter your temporary Guest PIN provided by the Super Admin.";
   } else {
     loginForm.classList.remove("hidden");
+    document.getElementById("login-otp-group")?.classList.add("hidden");
+    const otpInp = document.getElementById("login-otp-code");
+    if (otpInp) otpInp.value = "";
     badge.textContent = "Account Sign In";
     title.textContent = "Sign In to NetGuard";
     sub.textContent = "Enter your email and password to access the port scanner.";
@@ -972,6 +994,21 @@ function renderHistoryRows() {
     .join("");
 }
 
+function resetClientWorkspaceState() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  state.activeScanId = null;
+  state.historyCache = [];
+  state.adminCache = null;
+  resetResultsIfDeleted(null);
+  const dashBody = document.getElementById("dashboard-recent-tbody");
+  if (dashBody) dashBody.innerHTML = '<tr><td colspan="5" class="empty-cell">No scans recorded yet.</td></tr>';
+  const histBody = document.getElementById("history-tbody");
+  if (histBody) histBody.innerHTML = '<tr><td colspan="8" class="empty-cell">No scan history yet.</td></tr>';
+}
+
 function resetResultsIfDeleted(deletedId = null) {
   if (!state.currentResults) return;
   if (deletedId === null || Number(state.currentResults.id) === Number(deletedId)) {
@@ -1104,6 +1141,10 @@ function updateSidebarUser(user) {
     document.getElementById("sidebar-user-name").textContent = `${user.first_name} ${user.last_name}`;
     document.getElementById("sidebar-user-email").textContent = user.email;
     box.classList.remove("hidden");
+  } else if (state.currentGuest) {
+    document.getElementById("sidebar-user-name").textContent = state.currentGuest.label || "Guest";
+    document.getElementById("sidebar-user-email").textContent = "Temporary Guest PIN";
+    box.classList.remove("hidden");
   } else {
     box.classList.add("hidden");
   }
@@ -1117,15 +1158,18 @@ async function checkAuthStatus() {
     state.authEnabled = Boolean(auth.auth_enabled);
     state.hasUsers = Boolean(auth.has_users);
     state.currentUser = auth.user || null;
+    state.currentGuest = auth.guest || null;
     state.hasAdmin = Boolean(auth.has_admin);
     state.isSuperAdmin = Boolean(auth.is_super_admin);
     state.adminUsername = auth.admin_username || null;
     state.authenticated = Boolean(auth.authenticated);
+    state.maintenanceMode = Boolean(auth.maintenance_mode);
+    state.maintenanceMessage = auth.maintenance_message || "";
     updateSidebarUser(state.currentUser);
     document.getElementById("sidebar-lock-btn").classList.toggle("hidden", !state.authEnabled);
     return auth;
   } catch (_) {
-    return { auth_enabled: false, has_users: false, user: null, has_admin: false, is_super_admin: false, authenticated: false };
+    return { auth_enabled: false, has_users: false, user: null, guest: null, has_admin: false, is_super_admin: false, authenticated: false };
   }
 }
 
@@ -1171,9 +1215,68 @@ function eventBadgeHtml(ev) {
   return `<span class="badge ${cls}">${escapeHtml(evt)}</span>`;
 }
 
+function renderAdminAnalyticsChart(days) {
+  const box = document.getElementById("admin-analytics-chart");
+  if (!box) return;
+  if (!Array.isArray(days) || days.length === 0) {
+    box.innerHTML = '<p class="muted">No activity data available for chart.</p>';
+    return;
+  }
+  const width = 680;
+  const height = 190;
+  const padL = 34;
+  const padB = 28;
+  const padT = 16;
+  const plotW = width - padL - 20;
+  const plotH = height - padT - padB;
+  const maxVal = Math.max(1, ...days.flatMap((d) => [d.visits, d.logins, d.scans, d.alerts]));
+  const groupW = plotW / days.length;
+  const barW = Math.max(6, Math.min(12, Math.floor((groupW - 14) / 4)));
+
+  const bars = days
+    .map((d, idx) => {
+      const x0 = padL + idx * groupW + 7;
+      const metrics = [
+        { val: d.visits, color: "#38bdf8" },
+        { val: d.logins, color: "#10b981" },
+        { val: d.scans, color: "#f59e0b" },
+        { val: d.alerts, color: "#ef4444" },
+      ];
+      const rects = metrics
+        .map((m, mi) => {
+          const bh = Math.max(m.val > 0 ? 3 : 0, Math.round((m.val / maxVal) * plotH));
+          const bx = x0 + mi * (barW + 2);
+          const by = padT + plotH - bh;
+          return `<rect x="${bx}" y="${by}" width="${barW}" height="${bh}" rx="2" fill="${m.color}"><title>${d.date}: ${m.val}</title></rect>`;
+        })
+        .join("");
+      const labelX = x0 + barW * 2;
+      return `${rects}<text x="${labelX}" y="${height - 8}" text-anchor="middle" fill="#94a3b8" font-size="10">${escapeHtml(d.date.slice(5))}</text>`;
+    })
+    .join("");
+
+  box.innerHTML = `
+    <div style="overflow-x:auto;">
+      <svg viewBox="0 0 ${width} ${height}" style="width:100%; max-height:210px;" aria-label="7-Day Analytics Chart">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${width - 16}" y2="${padT + plotH}" stroke="rgba(148,163,184,0.25)" />
+        <text x="6" y="${padT + 8}" fill="#94a3b8" font-size="10">${maxVal}</text>
+        <text x="6" y="${padT + plotH}" fill="#94a3b8" font-size="10">0</text>
+        ${bars}
+      </svg>
+    </div>
+    <div class="chart-legend-row">
+      <span><i style="background:#38bdf8"></i>Visits</span>
+      <span><i style="background:#10b981"></i>Logins</span>
+      <span><i style="background:#f59e0b"></i>Scans</span>
+      <span><i style="background:#ef4444"></i>Failed/Blocked Alerts</span>
+    </div>`;
+}
+
 function renderAdminTables() {
   const data = state.adminCache;
   if (!data) return;
+
+  renderAdminAnalyticsChart(data.daily_stats || []);
 
   const searchQ = (document.getElementById("admin-user-search")?.value || "").trim().toLowerCase();
   const uBody = document.getElementById("admin-users-tbody");
@@ -1182,28 +1285,117 @@ function renderAdminTables() {
     return `${u.first_name} ${u.last_name} ${u.email}`.toLowerCase().includes(searchQ);
   });
   if (users.length === 0) {
-    uBody.innerHTML = '<tr><td colspan="8" class="empty-cell">No matching registered users found.</td></tr>';
+    uBody.innerHTML = '<tr><td colspan="9" class="empty-cell">No matching registered users found.</td></tr>';
   } else {
     uBody.innerHTML = users
-      .map(
-        (u) => `
+      .map((u) => {
+        const onlineBadge = u.is_online
+          ? '<span class="badge badge-open">● Online</span>'
+          : '<span class="badge badge-muted">Offline</span>';
+        const stateBadges = [
+          onlineBadge,
+          u.is_blocked ? '<span class="badge badge-closed">Blocked</span>' : "",
+          !u.is_approved ? '<span class="badge badge-amber">Pending</span>' : "",
+          u.is_locked ? '<span class="badge badge-amber">Locked</span>' : "",
+        ].filter(Boolean).join(" ");
+        const quotaBits = [
+          u.allow_public_scan ? "Public OK" : "Private Only",
+          u.max_ports_limit > 0 ? `${u.max_ports_limit}p max` : null,
+          u.daily_scan_limit > 0 ? `${u.daily_scan_limit}/day` : null,
+        ].filter(Boolean).join(" · ");
+        return `
         <tr>
           <td class="mono">#${u.id}</td>
+          <td><div class="btn-row">${stateBadges}</div></td>
           <td><strong>${escapeHtml(u.first_name)} ${escapeHtml(u.last_name)}</strong></td>
-          <td class="mono">${escapeHtml(u.email)}</td>
-          <td class="muted">${u.has_security_question ? escapeHtml(u.security_question) : "Not set"}</td>
-          <td>${formatDate(u.created_at)}</td>
+          <td>
+            <div class="mono">${escapeHtml(u.email)}</div>
+            <small class="muted">${u.totp_enabled ? "2FA Enabled" : "2FA Off"}</small>
+          </td>
+          <td><span class="badge badge-info">${escapeHtml(quotaBits)}</span></td>
+          <td>
+            <span class="badge badge-info">${u.scan_count || 0}</span>
+            <small class="mono muted">${escapeHtml(u.last_scan_target || "—")}</small>
+          </td>
           <td>${formatDate(u.last_login_at)}</td>
-          <td><span class="badge badge-cyan">${u.login_count || 0}</span>${u.is_locked ? ' <span class="badge badge-amber">Locked</span>' : ""}</td>
+          <td><span class="badge badge-cyan">${u.login_count || 0}</span></td>
           <td>
             <div class="btn-row">
+              ${!u.is_approved ? `<button type="button" class="btn btn-sm btn-primary" data-admin-approve-user="${u.id}">Approve</button>` : ""}
+              <button type="button" class="btn btn-sm btn-ghost" data-admin-block-user="${u.id}" data-admin-blocked="${u.is_blocked ? "1" : "0"}">${u.is_blocked ? "Unblock" : "Block"}</button>
+              ${u.is_locked ? `<button type="button" class="btn btn-sm btn-secondary" data-admin-unlock-user="${u.id}">Unlock</button>` : ""}
+              <button type="button" class="btn btn-sm btn-ghost" data-admin-policy-user="${u.id}" data-admin-policy-email="${escapeHtml(u.email)}" data-allow-pub="${u.allow_public_scan ? "1" : "0"}" data-max-ports="${u.max_ports_limit || 0}" data-daily-lim="${u.daily_scan_limit || 0}">Policy</button>
               <button type="button" class="btn btn-sm btn-secondary" data-admin-reset-user="${u.id}" data-admin-reset-email="${escapeHtml(u.email)}">Reset PW</button>
               <button type="button" class="btn btn-sm btn-danger" data-admin-del-user="${u.id}">Delete</button>
             </div>
           </td>
-        </tr>`
-      )
+        </tr>`;
+      })
       .join("");
+  }
+
+  const gBody = document.getElementById("admin-guest-tbody");
+  const guestCodes = data.guest_codes || [];
+  if (gBody) {
+    if (guestCodes.length === 0) {
+      gBody.innerHTML = '<tr><td colspan="5" class="empty-cell">No guest PINs created.</td></tr>';
+    } else {
+      gBody.innerHTML = guestCodes
+        .map((c) => {
+          const exhausted = c.used_count >= c.max_uses;
+          const stBadge = c.is_expired
+            ? '<span class="badge badge-closed">Expired</span>'
+            : exhausted
+              ? '<span class="badge badge-amber">Used Up</span>'
+              : '<span class="badge badge-open">Active</span>';
+          return `
+          <tr>
+            <td><strong>${escapeHtml(c.code_label)}</strong></td>
+            <td class="mono">${c.used_count}/${c.max_uses}</td>
+            <td>${formatDate(c.expires_iso)}</td>
+            <td>${stBadge}</td>
+            <td><button type="button" class="btn btn-sm btn-danger" data-admin-del-guest="${c.id}">Revoke</button></td>
+          </tr>`;
+        })
+        .join("");
+    }
+  }
+
+  const ipBody = document.getElementById("admin-ip-tbody");
+  const ipRules = data.ip_rules || [];
+  if (ipBody) {
+    if (ipRules.length === 0) {
+      ipBody.innerHTML = '<tr><td colspan="4" class="empty-cell">No IP rules configured (all IPs allowed).</td></tr>';
+    } else {
+      ipBody.innerHTML = ipRules
+        .map((r) => `
+          <tr>
+            <td><span class="badge ${r.rule_type === "block" ? "badge-closed" : "badge-open"}">${escapeHtml(r.rule_type.toUpperCase())}</span></td>
+            <td class="mono">${escapeHtml(r.ip_pattern)}</td>
+            <td class="muted">${escapeHtml(r.note || "—")}</td>
+            <td><button type="button" class="btn btn-sm btn-danger" data-admin-del-ip="${r.id}">Delete</button></td>
+          </tr>`)
+        .join("");
+    }
+  }
+
+  const pol = data.policy || {};
+  const polApp = document.getElementById("admin-pol-approval");
+  const polMaint = document.getElementById("admin-pol-maint");
+  const polMsg = document.getElementById("admin-pol-maint-msg");
+  if (polApp) polApp.checked = Boolean(pol.require_admin_approval);
+  if (polMaint) polMaint.checked = Boolean(pol.maintenance_mode);
+  if (polMsg && document.activeElement !== polMsg) polMsg.value = pol.maintenance_message || "";
+
+  const a2faBadge = document.getElementById("admin-2fa-badge");
+  const a2faSetupBtn = document.getElementById("admin-2fa-setup-btn");
+  const a2faDisablePanel = document.getElementById("admin-2fa-disable-panel");
+  if (a2faBadge && a2faSetupBtn && a2faDisablePanel) {
+    const enabled = Boolean(pol.admin_totp_enabled);
+    a2faBadge.textContent = enabled ? "Enabled" : "Disabled";
+    a2faBadge.className = `badge ${enabled ? "badge-open" : "badge-muted"}`;
+    a2faSetupBtn.classList.toggle("hidden", enabled);
+    a2faDisablePanel.classList.toggle("hidden", !enabled);
   }
 
   const vsBody = document.getElementById("admin-visitors-summary-tbody");
@@ -1230,6 +1422,34 @@ function renderAdminTables() {
       .join("");
   }
 
+  const usBody = document.getElementById("admin-scans-tbody");
+  const usList = data.user_scans || [];
+  if (usBody) {
+    if (usList.length === 0) {
+      usBody.innerHTML = '<tr><td colspan="6" class="empty-cell">No user scans recorded yet.</td></tr>';
+    } else {
+      usBody.innerHTML = usList
+        .map(
+          (sc) => `
+          <tr>
+            <td>${formatDate(sc.created_at)}</td>
+            <td>
+              <div><strong>${escapeHtml(sc.user_name)}</strong></div>
+              <small class="mono muted">${escapeHtml(sc.user_email)}</small>
+            </td>
+            <td>
+              <div class="mono">${escapeHtml(sc.target_ip)}</div>
+              <small class="muted">${escapeHtml(sc.hostname || "")}</small>
+            </td>
+            <td class="mono">${escapeHtml(sc.port_spec)} <small class="muted">(${escapeHtml(sc.protocol || "TCP")})</small></td>
+            <td><span class="badge badge-open">${sc.open_count || 0}</span></td>
+            <td>${statusBadge(sc.status)}</td>
+          </tr>`
+        )
+        .join("");
+    }
+  }
+
   const filterMode = document.getElementById("admin-visit-filter")?.value || "all";
   const vBody = document.getElementById("admin-visits-tbody");
   const visits = (data.visits || []).filter((v) => {
@@ -1237,7 +1457,9 @@ function renderAdminTables() {
     if (filterMode === "visits") return ev === "PAGE_VISIT";
     if (filterMode === "auth") return ev.startsWith("USER_") || ev.includes("PASSWORD");
     if (filterMode === "warn") return ev.includes("FAILED") || ev.includes("LOCKED");
-    if (filterMode === "scans") return ev.includes("SCAN") || ev.includes("DISCOVERY");
+    if (filterMode === "scans") {
+      return ev.includes("SCAN") || ev.includes("DISCOVERY") || ev.includes("PING") || ev.includes("DNS") || ev.includes("SCHEDULE");
+    }
     return true;
   });
   if (visits.length === 0) {
@@ -1269,11 +1491,36 @@ async function loadAdminPanel() {
     state.adminCache = data;
     const sum = data.summary || {};
     document.getElementById("admin-kpi-users").textContent = sum.total_users ?? 0;
+    const pendEl = document.getElementById("admin-kpi-pending-meta");
+    if (pendEl) pendEl.textContent = `${sum.pending_users ?? 0} pending`;
+    const onlineEl = document.getElementById("admin-kpi-online");
+    if (onlineEl) onlineEl.textContent = sum.online_users ?? 0;
     const uniqEl = document.getElementById("admin-kpi-unique-visitors");
     if (uniqEl) uniqEl.textContent = sum.unique_visitors ?? 0;
     document.getElementById("admin-kpi-visits").textContent = sum.total_visits ?? 0;
     document.getElementById("admin-kpi-logins").textContent = sum.total_logins ?? 0;
     document.getElementById("admin-kpi-scans").textContent = sum.total_scans ?? 0;
+
+    // Real-time Super Admin alerts on new registrations or security blocks/lockouts
+    const curUsersCount = Number(sum.total_users ?? 0);
+    if (state.lastKnownUsersCount !== null && curUsersCount > state.lastKnownUsersCount) {
+      showToast("Admin Alert: New user account registered!", "info");
+      playAlertChime();
+    }
+    state.lastKnownUsersCount = curUsersCount;
+
+    const latestSecAlert = (data.visits || []).find((v) =>
+      ["USER_LOCKED", "ADMIN_LOCKED", "IP_BLOCKED"].includes(String(v.event))
+    );
+    if (latestSecAlert) {
+      const aid = Number(latestSecAlert.id || 0);
+      if (state.lastKnownAlertId > 0 && aid > state.lastKnownAlertId) {
+        showToast(`Security Alert (${latestSecAlert.event}): ${latestSecAlert.visitor_ip}`, "error");
+        playAlertChime();
+      }
+      state.lastKnownAlertId = Math.max(state.lastKnownAlertId, aid);
+    }
+
     renderAdminTables();
   } catch (err) {
     showToast(err.message, "error");
@@ -1311,6 +1558,17 @@ async function loadSettings() {
           }
         }
         document.getElementById("profile-sec-answer").value = "";
+
+        const u2faEnabled = Boolean(state.currentUser.totp_enabled);
+        const u2Badge = document.getElementById("user-2fa-status-badge");
+        const u2SetupBtn = document.getElementById("user-2fa-setup-btn");
+        const u2DisablePanel = document.getElementById("user-2fa-disable-panel");
+        if (u2Badge && u2SetupBtn && u2DisablePanel) {
+          u2Badge.textContent = u2faEnabled ? "Enabled" : "Disabled";
+          u2Badge.className = `badge ${u2faEnabled ? "badge-open" : "badge-muted"}`;
+          u2SetupBtn.classList.toggle("hidden", u2faEnabled);
+          u2DisablePanel.classList.toggle("hidden", !u2faEnabled);
+        }
       } else {
         profileCard.classList.add("hidden");
       }
@@ -1822,10 +2080,35 @@ function initEvents() {
 
   document.getElementById("show-register-btn").addEventListener("click", () => showAuthScreen("register"));
   document.getElementById("show-login-btn").addEventListener("click", () => showAuthScreen("login"));
+  document.getElementById("show-guest-pin-btn").addEventListener("click", () => showAuthScreen("guest"));
+  document.getElementById("guest-back-btn").addEventListener("click", () => showAuthScreen("login"));
   document.getElementById("show-forgot-btn").addEventListener("click", () => {
     showAuthScreen("forgot", document.getElementById("login-email").value.trim());
   });
   document.getElementById("forgot-back-btn").addEventListener("click", () => showAuthScreen("login"));
+
+  document.getElementById("guest-pin-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const guest_name = document.getElementById("guest-name").value.trim();
+    const pin = document.getElementById("guest-pin").value.trim();
+    try {
+      const res = await api("/api/auth/guest-login", {
+        method: "POST",
+        body: JSON.stringify({ guest_name, pin }),
+      });
+      document.getElementById("guest-pin-form").reset();
+      resetClientWorkspaceState();
+      state.currentUser = null;
+      state.isSuperAdmin = false;
+      state.currentGuest = res.guest || { label: guest_name || "Guest" };
+      state.authenticated = true;
+      updateSidebarUser(null);
+      openWorkspace();
+      showToast(`Signed in as Temporary Guest (${state.currentGuest.label}).`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
 
   document.getElementById("forgot-find-btn").addEventListener("click", async () => {
     const email = document.getElementById("forgot-email").value.trim();
@@ -1914,13 +2197,24 @@ function initEvents() {
     const username = document.getElementById("admin-login-user").value.trim();
     const password = document.getElementById("admin-login-pass").value;
     const remember = document.getElementById("admin-login-remember").checked;
+    const otp_code = document.getElementById("admin-otp-code")?.value.trim() || "";
     try {
       const res = await api("/api/admin/login", {
         method: "POST",
-        body: JSON.stringify({ username, password, remember }),
+        body: JSON.stringify({ username, password, remember, otp_code }),
       });
+      if (res.requires_2fa) {
+        document.getElementById("admin-otp-group").classList.remove("hidden");
+        document.getElementById("admin-otp-code").focus();
+        showToast("Enter your 6-digit Super Admin 2FA authenticator code.", "info");
+        return;
+      }
       document.getElementById("admin-login-pass").value = "";
+      document.getElementById("admin-otp-code").value = "";
+      document.getElementById("admin-otp-group").classList.add("hidden");
       document.getElementById("admin-lockout-banner").classList.add("hidden");
+      resetClientWorkspaceState();
+      state.currentGuest = null;
       state.isSuperAdmin = true;
       state.adminUsername = res.admin_username;
       state.authenticated = true;
@@ -1935,6 +2229,20 @@ function initEvents() {
     }
   });
 
+  const adminPolicyModal = document.getElementById("admin-policy-modal");
+  const closeAdminPolicyModal = () => {
+    adminPolicyModal.classList.add("hidden");
+    document.getElementById("admin-user-policy-form").reset();
+  };
+  document.getElementById("admin-policy-close-btn").addEventListener("click", closeAdminPolicyModal);
+  document.getElementById("admin-policy-cancel-btn").addEventListener("click", closeAdminPolicyModal);
+
+  document.querySelectorAll("[data-admin-export]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      window.location.href = `/api/admin/export/${btn.dataset.adminExport}`;
+    });
+  });
+
   const adminResetModal = document.getElementById("admin-reset-modal");
   const closeAdminResetModal = () => {
     adminResetModal.classList.add("hidden");
@@ -1944,9 +2252,69 @@ function initEvents() {
   document.getElementById("admin-reset-cancel-btn").addEventListener("click", closeAdminResetModal);
 
   document.getElementById("refresh-admin-btn").addEventListener("click", loadAdminPanel);
+  document.getElementById("clear-admin-visits-btn").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/admin/visits", { method: "DELETE" });
+      await loadAdminPanel();
+      showToast(`Cleared ${res.cleared ?? 0} visitor record(s).`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
   document.getElementById("admin-user-search").addEventListener("input", renderAdminTables);
   document.getElementById("admin-visit-filter").addEventListener("change", renderAdminTables);
   document.getElementById("admin-users-tbody").addEventListener("click", async (e) => {
+    const approveBtn = e.target.closest("button[data-admin-approve-user]");
+    if (approveBtn) {
+      const uid = Number(approveBtn.dataset.adminApproveUser);
+      try {
+        await api(`/api/admin/users/${uid}/approve`, { method: "POST", body: JSON.stringify({ approved: true }) });
+        showToast(`Approved user #${uid}`, "success");
+        loadAdminPanel();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+      return;
+    }
+    const blockBtn = e.target.closest("button[data-admin-block-user]");
+    if (blockBtn) {
+      const uid = Number(blockBtn.dataset.adminBlockUser);
+      const nextBlocked = blockBtn.dataset.adminBlocked !== "1";
+      try {
+        await api(`/api/admin/users/${uid}/block`, { method: "POST", body: JSON.stringify({ blocked: nextBlocked }) });
+        showToast(`User #${uid} ${nextBlocked ? "blocked" : "unblocked"}.`, "success");
+        loadAdminPanel();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+      return;
+    }
+    const unlockBtn = e.target.closest("button[data-admin-unlock-user]");
+    if (unlockBtn) {
+      const uid = Number(unlockBtn.dataset.adminUnlockUser);
+      try {
+        await api(`/api/admin/users/${uid}/unlock`, { method: "POST" });
+        showToast(`Unlocked user #${uid}`, "success");
+        loadAdminPanel();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+      return;
+    }
+    const policyBtn = e.target.closest("button[data-admin-policy-user]");
+    if (policyBtn) {
+      document.getElementById("admin-pol-user-id").value = policyBtn.dataset.adminPolicyUser;
+      document.getElementById("admin-pol-user-email").textContent = policyBtn.dataset.adminPolicyEmail || "User";
+      document.getElementById("admin-pol-public-scan").checked = policyBtn.dataset.allowPub === "1";
+      document.getElementById("admin-pol-max-ports").value = policyBtn.dataset.maxPorts || "0";
+      document.getElementById("admin-pol-daily-scans").value = policyBtn.dataset.dailyLim || "0";
+      adminPolicyModal.classList.remove("hidden");
+      return;
+    }
     const resetBtn = e.target.closest("button[data-admin-reset-user]");
     if (resetBtn) {
       document.getElementById("admin-reset-user-id").value = resetBtn.dataset.adminResetUser;
@@ -1960,6 +2328,152 @@ function initEvents() {
     try {
       await api(`/api/admin/users/${uid}`, { method: "DELETE" });
       showToast(`Deleted user #${uid}`, "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-user-policy-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const uid = Number(document.getElementById("admin-pol-user-id").value);
+    try {
+      await api(`/api/admin/users/${uid}/policy`, {
+        method: "PUT",
+        body: JSON.stringify({
+          allow_public_scan: document.getElementById("admin-pol-public-scan").checked,
+          max_ports_limit: Number(document.getElementById("admin-pol-max-ports").value || 0),
+          daily_scan_limit: Number(document.getElementById("admin-pol-daily-scans").value || 0),
+        }),
+      });
+      closeAdminPolicyModal();
+      showToast("User scan policy & quota updated.", "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-guest-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/admin/guest-codes", {
+        method: "POST",
+        body: JSON.stringify({
+          label: document.getElementById("admin-guest-label").value.trim(),
+          minutes_valid: Number(document.getElementById("admin-guest-minutes").value || 60),
+          max_uses: Number(document.getElementById("admin-guest-uses").value || 5),
+        }),
+      });
+      document.getElementById("admin-guest-form").reset();
+      document.getElementById("admin-guest-minutes").value = 60;
+      document.getElementById("admin-guest-uses").value = 5;
+      const pinBanner = document.getElementById("admin-new-pin-banner");
+      pinBanner.innerHTML = `New Guest PIN created: <strong class="mono">${escapeHtml(res.pin)}</strong> (share with visitor; valid ${res.code?.max_uses || 5} uses)`;
+      pinBanner.classList.remove("hidden");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-guest-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-admin-del-guest]");
+    if (!btn) return;
+    try {
+      await api(`/api/admin/guest-codes/${Number(btn.dataset.adminDelGuest)}`, { method: "DELETE" });
+      showToast("Guest PIN revoked.", "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-ip-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/admin/ip-rules", {
+        method: "POST",
+        body: JSON.stringify({
+          rule_type: document.getElementById("admin-ip-type").value,
+          ip_pattern: document.getElementById("admin-ip-pattern").value.trim(),
+          note: document.getElementById("admin-ip-note").value.trim(),
+        }),
+      });
+      document.getElementById("admin-ip-form").reset();
+      showToast("IP access rule saved.", "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-ip-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-admin-del-ip]");
+    if (!btn) return;
+    try {
+      await api(`/api/admin/ip-rules/${Number(btn.dataset.adminDelIp)}`, { method: "DELETE" });
+      showToast("IP rule removed.", "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-policy-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/admin/policy", {
+        method: "PUT",
+        body: JSON.stringify({
+          require_admin_approval: document.getElementById("admin-pol-approval").checked,
+          maintenance_mode: document.getElementById("admin-pol-maint").checked,
+          maintenance_message: document.getElementById("admin-pol-maint-msg").value.trim(),
+        }),
+      });
+      state.maintenanceMode = Boolean(res.policy?.maintenance_mode);
+      state.maintenanceMessage = res.policy?.maintenance_message || "";
+      showToast("Global policy updated.", "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-2fa-setup-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/admin/2fa/setup", { method: "POST" });
+      document.getElementById("admin-2fa-secret").value = res.secret;
+      document.getElementById("admin-2fa-setup-panel").classList.remove("hidden");
+      showToast("Add secret key to Authenticator app and verify with a 6-digit code.", "info");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-2fa-confirm-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/admin/2fa/confirm", {
+        method: "POST",
+        body: JSON.stringify({ otp_code: document.getElementById("admin-2fa-verify-code").value.trim() }),
+      });
+      document.getElementById("admin-2fa-verify-code").value = "";
+      document.getElementById("admin-2fa-setup-panel").classList.add("hidden");
+      showToast("Super Admin 2FA enabled!", "success");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-2fa-disable-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/admin/2fa/disable", {
+        method: "POST",
+        body: JSON.stringify({ current_password: document.getElementById("admin-2fa-disable-pw").value }),
+      });
+      document.getElementById("admin-2fa-disable-pw").value = "";
+      showToast("Super Admin 2FA disabled.", "info");
       loadAdminPanel();
     } catch (err) {
       showToast(err.message, "error");
@@ -2022,7 +2536,7 @@ function initEvents() {
       return;
     }
     try {
-      await api("/api/auth/register", {
+      const res = await api("/api/auth/register", {
         method: "POST",
         body: JSON.stringify({
           first_name,
@@ -2039,7 +2553,12 @@ function initEvents() {
       document.getElementById("reg-pw-strength").classList.add("hidden");
       document.getElementById("reg-match-hint").classList.add("hidden");
       showAuthScreen("login", email);
-      showToast("Account created! Now sign in with your email and password.", "success");
+      showToast(
+        res.pending_approval
+          ? "Account created! Awaiting Super Admin approval before you can sign in."
+          : "Account created! Now sign in with your email and password.",
+        res.pending_approval ? "info" : "success"
+      );
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -2050,13 +2569,24 @@ function initEvents() {
     const email = document.getElementById("login-email").value.trim();
     const password = document.getElementById("login-password").value;
     const remember = document.getElementById("login-remember").checked;
+    const otp_code = document.getElementById("login-otp-code")?.value.trim() || "";
     try {
       const res = await api("/api/auth/login", {
         method: "POST",
-        body: JSON.stringify({ email, password, remember }),
+        body: JSON.stringify({ email, password, remember, otp_code }),
       });
+      if (res.requires_2fa) {
+        document.getElementById("login-otp-group").classList.remove("hidden");
+        document.getElementById("login-otp-code").focus();
+        showToast("Enter your 6-digit 2FA authenticator code to finish signing in.", "info");
+        return;
+      }
       document.getElementById("login-password").value = "";
+      document.getElementById("login-otp-code").value = "";
+      document.getElementById("login-otp-group").classList.add("hidden");
       document.getElementById("auth-lockout-banner").classList.add("hidden");
+      resetClientWorkspaceState();
+      state.currentGuest = null;
       if (res.is_super_admin) {
         document.getElementById("login-email").value = "";
         state.currentUser = null;
@@ -2080,6 +2610,49 @@ function initEvents() {
       if (err.status === 429 && err.lockedSeconds) {
         startLockoutCountdown("auth-lockout-banner", "login-submit-btn", err.lockedSeconds, "userLockTimer");
       }
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("user-2fa-setup-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/profile/2fa/setup", { method: "POST" });
+      document.getElementById("user-2fa-secret").value = res.secret;
+      document.getElementById("user-2fa-uri").value = res.otpauth_uri;
+      document.getElementById("user-2fa-setup-panel").classList.remove("hidden");
+      showToast("Add the secret key to your Authenticator app, then enter a 6-digit code.", "info");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("user-2fa-confirm-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/profile/2fa/confirm", {
+        method: "POST",
+        body: JSON.stringify({ otp_code: document.getElementById("user-2fa-verify-code").value.trim() }),
+      });
+      state.currentUser = res.user;
+      document.getElementById("user-2fa-verify-code").value = "";
+      document.getElementById("user-2fa-setup-panel").classList.add("hidden");
+      loadSettings();
+      showToast("2FA protection enabled for your account!", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("user-2fa-disable-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/profile/2fa/disable", {
+        method: "POST",
+        body: JSON.stringify({ current_password: document.getElementById("user-2fa-disable-pw").value }),
+      });
+      state.currentUser = res.user;
+      document.getElementById("user-2fa-disable-pw").value = "";
+      loadSettings();
+      showToast("2FA disabled for your account.", "info");
+    } catch (err) {
       showToast(err.message, "error");
     }
   });
@@ -2147,9 +2720,11 @@ function initEvents() {
   document.getElementById("sidebar-logout-btn").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" });
     state.currentUser = null;
+    state.currentGuest = null;
     state.isSuperAdmin = false;
     state.adminUsername = null;
     state.authenticated = false;
+    resetClientWorkspaceState();
     if (state.adminRefreshTimer) {
       clearInterval(state.adminRefreshTimer);
       state.adminRefreshTimer = null;
@@ -2163,12 +2738,20 @@ function initEvents() {
   document.getElementById("sidebar-lock-btn").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" });
     state.currentUser = null;
+    state.currentGuest = null;
     state.isSuperAdmin = false;
     state.adminUsername = null;
     state.authenticated = false;
+    resetClientWorkspaceState();
     updateSidebarUser(null);
     showLockScreen();
   });
+
+  state.heartbeatTimer = setInterval(() => {
+    if (state.currentUser && !document.getElementById("main-app-shell").classList.contains("hidden")) {
+      api("/api/auth/heartbeat", { method: "POST" }).catch(() => {});
+    }
+  }, 30000);
 }
 
 document.addEventListener("DOMContentLoaded", async () => {

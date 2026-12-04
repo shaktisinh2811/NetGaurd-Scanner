@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='13') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='16') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
@@ -57,6 +57,7 @@
         Caps Lock is ON — passwords are case-sensitive.
       </div>
       <div id="auth-lockout-banner" class="auth-alert auth-alert-danger hidden" role="alert"></div>
+      <div id="auth-maintenance-banner" class="auth-alert auth-alert-warn hidden" role="status"></div>
 
       <!-- Sign In Form -->
       <form id="login-form" class="stack-form auth-form">
@@ -68,6 +69,10 @@
           <label for="login-password">Password</label>
           <input id="login-password" type="password" placeholder="Enter your password" autocomplete="current-password" required />
         </div>
+        <div id="login-otp-group" class="form-group hidden">
+          <label for="login-otp-code">2FA Authenticator Code (6 digits)</label>
+          <input id="login-otp-code" type="text" inputmode="numeric" maxlength="6" placeholder="Enter 6-digit OTP code" autocomplete="one-time-code" />
+        </div>
         <div class="auth-options-row">
           <label class="checkbox-row">
             <input id="login-remember" type="checkbox" />
@@ -78,6 +83,9 @@
         <button type="submit" id="login-submit-btn" class="btn btn-primary btn-start">Login →</button>
         <button type="button" id="show-register-btn" class="btn btn-ghost auth-switch-btn">
           First time here? Create an account
+        </button>
+        <button type="button" id="show-guest-pin-btn" class="btn btn-sm btn-ghost auth-switch-btn">
+          Have a Guest Access PIN? Temporary Login →
         </button>
       </form>
 
@@ -168,6 +176,22 @@
         </button>
       </form>
 
+      <!-- Temporary Guest Access PIN Form -->
+      <form id="guest-pin-form" class="stack-form auth-form hidden">
+        <div class="form-group">
+          <label for="guest-name">Your Name (optional)</label>
+          <input id="guest-name" type="text" maxlength="40" placeholder="e.g. Guest Auditor" />
+        </div>
+        <div class="form-group">
+          <label for="guest-pin">Temporary Guest PIN</label>
+          <input id="guest-pin" type="text" placeholder="e.g. NG-7K4M92" required />
+        </div>
+        <button type="submit" class="btn btn-primary btn-start">Enter as Temporary Guest →</button>
+        <button type="button" id="guest-back-btn" class="btn btn-ghost auth-switch-btn">
+          ← Back to Sign In
+        </button>
+      </form>
+
       <div id="open-admin-auth-wrap" class="admin-entry-wrap hidden">
         <button type="button" id="open-admin-auth-btn" class="btn btn-sm btn-ghost auth-switch-btn">
           Super Admin Setup (Owner Only) →
@@ -198,6 +222,10 @@
         <div class="form-group">
           <label for="admin-login-pass">Super Admin Password</label>
           <input id="admin-login-pass" type="password" placeholder="Enter Super Admin password" autocomplete="current-password" required />
+        </div>
+        <div id="admin-otp-group" class="form-group hidden">
+          <label for="admin-otp-code">Super Admin 2FA Code (6 digits)</label>
+          <input id="admin-otp-code" type="text" inputmode="numeric" maxlength="6" placeholder="Enter 6-digit OTP code" autocomplete="one-time-code" />
         </div>
         <label class="checkbox-row">
           <input id="admin-login-remember" type="checkbox" />
@@ -924,6 +952,39 @@
               <button type="submit" class="btn btn-primary">Change Password</button>
             </form>
           </div>
+
+          <div id="user-2fa-box" class="auth-box" style="margin-top: 18px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+              <div>
+                <strong>Two-Factor Authentication (2FA TOTP)</strong><br />
+                <small class="muted">Protect your account with Google Authenticator / Microsoft Authenticator 6-digit codes.</small>
+              </div>
+              <div class="btn-row">
+                <span id="user-2fa-status-badge" class="badge badge-muted">Disabled</span>
+                <button type="button" id="user-2fa-setup-btn" class="btn btn-sm btn-secondary">Setup 2FA</button>
+              </div>
+            </div>
+            <div id="user-2fa-setup-panel" class="stack-form hidden" style="margin-top:12px;">
+              <div class="two-col">
+                <div class="form-group">
+                  <label>Secret Key (Manual Entry)</label>
+                  <input id="user-2fa-secret" type="text" readonly class="mono" />
+                </div>
+                <div class="form-group">
+                  <label>Authenticator URI (<code class="mono">otpauth://</code>)</label>
+                  <input id="user-2fa-uri" type="text" readonly class="mono" />
+                </div>
+              </div>
+              <div class="inline-action-row">
+                <input id="user-2fa-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="Enter 6-digit code from Authenticator app" />
+                <button type="button" id="user-2fa-confirm-btn" class="btn btn-primary">Verify &amp; Enable 2FA</button>
+              </div>
+            </div>
+            <div id="user-2fa-disable-panel" class="inline-action-row hidden" style="margin-top:12px;">
+              <input id="user-2fa-disable-pw" type="password" placeholder="Enter current password to disable 2FA" />
+              <button type="button" id="user-2fa-disable-btn" class="btn btn-danger">Disable 2FA</button>
+            </div>
+          </div>
         </div>
 
         <div class="scanner-layout">
@@ -1020,7 +1081,12 @@
           <div class="card kpi-card">
             <div class="kpi-label">Registered Users</div>
             <div class="kpi-value accent-cyan" id="admin-kpi-users">0</div>
-            <div class="kpi-meta">Created accounts</div>
+            <div class="kpi-meta" id="admin-kpi-pending-meta">0 pending</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">Online Now</div>
+            <div class="kpi-value accent-green" id="admin-kpi-online">0</div>
+            <div class="kpi-meta">Active in last 2m</div>
           </div>
           <div class="card kpi-card">
             <div class="kpi-label">Unique Visitors</div>
@@ -1044,9 +1110,23 @@
           </div>
         </div>
 
+        <div class="card" style="margin-bottom: 18px;">
+          <div class="card-header">
+            <h2>7-Day Activity &amp; Security Analytics</h2>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm btn-ghost" data-admin-export="csv">Export CSV</button>
+              <button type="button" class="btn btn-sm btn-ghost" data-admin-export="json">Export JSON</button>
+              <button type="button" class="btn btn-sm btn-primary" data-admin-export="pdf">Export Audit PDF</button>
+            </div>
+          </div>
+          <div id="admin-analytics-chart" class="chart-box">
+            <p class="muted">Loading 7-day activity analytics...</p>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-header">
-            <h2>Registered User Accounts</h2>
+            <h2>Registered User Accounts &amp; Moderation</h2>
             <div class="btn-row">
               <input id="admin-user-search" type="search" class="admin-filter-input" placeholder="Search name or email..." />
               <button type="button" id="refresh-admin-btn" class="btn btn-sm btn-secondary">Refresh Data</button>
@@ -1057,17 +1137,18 @@
               <thead>
                 <tr>
                   <th>ID</th>
+                  <th>Status &amp; Online</th>
                   <th>Full Name</th>
-                  <th>Email Address</th>
-                  <th>Recovery Question</th>
-                  <th>Created At</th>
+                  <th>Email &amp; 2FA</th>
+                  <th>Quota / Policy</th>
+                  <th>Scans &amp; Last Target</th>
                   <th>Last Login</th>
                   <th>Logins</th>
-                  <th>Action</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="admin-users-tbody">
-                <tr><td colspan="8" class="empty-cell">No registered users yet.</td></tr>
+                <tr><td colspan="9" class="empty-cell">No registered users yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1076,7 +1157,10 @@
         <div class="card" style="margin-top: 18px;">
           <div class="card-header">
             <h2>All Tool Visitors (Active &amp; Past Guests / Users)</h2>
-            <span class="badge badge-cyan">Live Visitor Summary</span>
+            <div class="btn-row">
+              <span class="badge badge-cyan">Live Visitor Summary</span>
+              <button type="button" id="clear-admin-visits-btn" class="btn btn-sm btn-danger">Clear Visitors</button>
+            </div>
           </div>
           <div class="table-wrap compact-table">
             <table class="data-table">
@@ -1093,6 +1177,30 @@
               </thead>
               <tbody id="admin-visitors-summary-tbody">
                 <tr><td colspan="7" class="empty-cell">No visitors tracked yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 18px;">
+          <div class="card-header">
+            <h2>User Scan Activity (Who Scanned Which IP)</h2>
+            <span class="badge badge-amber">Per-User Scan Audit</span>
+          </div>
+          <div class="table-wrap compact-table">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>User / Account</th>
+                  <th>Target IP &amp; Host</th>
+                  <th>Ports &amp; Proto</th>
+                  <th>Open</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="admin-scans-tbody">
+                <tr><td colspan="6" class="empty-cell">No user scans recorded yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1131,29 +1239,166 @@
           </div>
         </div>
 
-        <div class="card" style="margin-top: 18px; max-width: 560px;">
-          <div class="card-header">
-            <h2>Update Super Admin Credentials</h2>
-            <span class="badge badge-amber">Owner Only</span>
+        <div class="scanner-layout" style="margin-top: 18px;">
+          <div class="card">
+            <div class="card-header">
+              <h2>Temporary Guest Access PINs</h2>
+              <span class="badge badge-cyan">Guest Access</span>
+            </div>
+            <div id="admin-new-pin-banner" class="auth-alert auth-alert-warn hidden" style="margin-bottom:12px;"></div>
+            <form id="admin-guest-form" class="stack-form" style="margin-bottom:14px;">
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="admin-guest-label">Visitor / Guest Label</label>
+                  <input id="admin-guest-label" type="text" placeholder="e.g. Lab Reviewer" required />
+                </div>
+                <div class="form-group">
+                  <label for="admin-guest-minutes">Valid Minutes</label>
+                  <input id="admin-guest-minutes" type="number" min="1" max="10080" value="60" required />
+                </div>
+              </div>
+              <div class="inline-action-row">
+                <input id="admin-guest-uses" type="number" min="1" max="1000" value="5" title="Max Uses" />
+                <button type="submit" class="btn btn-secondary">Generate Guest PIN</button>
+              </div>
+            </form>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Label</th>
+                    <th>Uses</th>
+                    <th>Expires</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-guest-tbody">
+                  <tr><td colspan="5" class="empty-cell">No guest PINs created.</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
-          <p class="muted" style="font-size: 0.83rem; margin-bottom: 12px;">
-            Private Owner Portal URL: <code class="mono">/admin</code> (hidden from public visitor login).
-          </p>
-          <form id="admin-creds-form" class="stack-form">
-            <div class="form-group">
-              <label for="admin-cur-pass">Current Super Admin Password</label>
-              <input id="admin-cur-pass" type="password" required />
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Visitor IP Blocklist &amp; Allowlist</h2>
+              <span class="badge badge-amber">IP Access Guard</span>
             </div>
-            <div class="form-group">
-              <label for="admin-new-user">New Username (optional)</label>
-              <input id="admin-new-user" type="text" placeholder="Leave blank to keep current username" />
+            <form id="admin-ip-form" class="stack-form" style="margin-bottom:14px;">
+              <div class="two-col">
+                <div class="form-group">
+                  <label for="admin-ip-type">Rule Type</label>
+                  <select id="admin-ip-type">
+                    <option value="block">Block IP / Range</option>
+                    <option value="allow">Allowlist Only IP / Range</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="admin-ip-pattern">IPv4 Address or CIDR</label>
+                  <input id="admin-ip-pattern" type="text" placeholder="e.g. 192.168.1.50 or 10.0.0.0/24" required />
+                </div>
+              </div>
+              <div class="inline-action-row">
+                <input id="admin-ip-note" type="text" placeholder="Optional reason/note" />
+                <button type="submit" class="btn btn-primary">Add IP Rule</button>
+              </div>
+            </form>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>IP / CIDR</th>
+                    <th>Note</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-ip-tbody">
+                  <tr><td colspan="4" class="empty-cell">No IP rules configured (all IPs allowed).</td></tr>
+                </tbody>
+              </table>
             </div>
-            <div class="form-group">
-              <label for="admin-new-pass">New Password (optional, min 6 chars)</label>
-              <input id="admin-new-pass" type="password" placeholder="Leave blank to keep current password" />
+          </div>
+        </div>
+
+        <div class="scanner-layout" style="margin-top: 18px;">
+          <div class="card">
+            <div class="card-header">
+              <h2>Global Access Policy &amp; Admin 2FA</h2>
+              <span class="badge badge-amber">Owner Controls</span>
             </div>
-            <button type="submit" class="btn btn-primary">Update Super Admin</button>
-          </form>
+            <form id="admin-policy-form" class="stack-form">
+              <label class="checkbox-row auth-box">
+                <input id="admin-pol-approval" type="checkbox" />
+                <span>
+                  <strong>Require Super Admin Approval for New Accounts</strong><br />
+                  <small class="muted">New registrations stay Pending until approved by Super Admin.</small>
+                </span>
+              </label>
+              <label class="checkbox-row auth-box">
+                <input id="admin-pol-maint" type="checkbox" />
+                <span>
+                  <strong>Enable Maintenance Mode</strong><br />
+                  <small class="muted">Shows maintenance notice on login page and pauses regular user &amp; guest access.</small>
+                </span>
+              </label>
+              <div class="form-group">
+                <label for="admin-pol-maint-msg">Maintenance Banner Message</label>
+                <input id="admin-pol-maint-msg" type="text" placeholder="NetGuard is currently under scheduled maintenance." />
+              </div>
+              <button type="submit" class="btn btn-primary">Save Global Policy</button>
+            </form>
+
+            <div class="auth-box" style="margin-top: 16px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div>
+                  <strong>Super Admin 2FA (TOTP)</strong><br />
+                  <small class="muted">Extra 6-digit Authenticator verification on Super Admin login.</small>
+                </div>
+                <div class="btn-row">
+                  <span id="admin-2fa-badge" class="badge badge-muted">Disabled</span>
+                  <button type="button" id="admin-2fa-setup-btn" class="btn btn-sm btn-secondary">Setup Admin 2FA</button>
+                </div>
+              </div>
+              <div id="admin-2fa-setup-panel" class="stack-form hidden" style="margin-top:10px;">
+                <input id="admin-2fa-secret" type="text" readonly class="mono" />
+                <div class="inline-action-row">
+                  <input id="admin-2fa-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit OTP code" />
+                  <button type="button" id="admin-2fa-confirm-btn" class="btn btn-primary">Enable 2FA</button>
+                </div>
+              </div>
+              <div id="admin-2fa-disable-panel" class="inline-action-row hidden" style="margin-top:10px;">
+                <input id="admin-2fa-disable-pw" type="password" placeholder="Current Super Admin password" />
+                <button type="button" id="admin-2fa-disable-btn" class="btn btn-danger">Disable 2FA</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Update Super Admin Credentials</h2>
+              <span class="badge badge-amber">Owner Only</span>
+            </div>
+            <p class="muted" style="font-size: 0.83rem; margin-bottom: 12px;">
+              Private Owner Portal URL: <code class="mono">/admin</code> (hidden from public visitor login).
+            </p>
+            <form id="admin-creds-form" class="stack-form">
+              <div class="form-group">
+                <label for="admin-cur-pass">Current Super Admin Password</label>
+                <input id="admin-cur-pass" type="password" required />
+              </div>
+              <div class="form-group">
+                <label for="admin-new-user">New Username (optional)</label>
+                <input id="admin-new-user" type="text" placeholder="Leave blank to keep current username" />
+              </div>
+              <div class="form-group">
+                <label for="admin-new-pass">New Password (optional, min 6 chars)</label>
+                <input id="admin-new-pass" type="password" placeholder="Leave blank to keep current password" />
+              </div>
+              <button type="submit" class="btn btn-primary">Update Super Admin</button>
+            </form>
+          </div>
         </div>
       </section>
     </main>
@@ -1187,6 +1432,40 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='13') }}"></script>
+  <!-- Per-User Quota & Permission Modal -->
+  <div id="admin-policy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="admin-policy-modal-title">
+    <div class="card modal-card">
+      <div class="card-header">
+        <h2 id="admin-policy-modal-title">User Scan Policy &amp; Quotas</h2>
+        <button type="button" id="admin-policy-close-btn" class="btn btn-sm btn-ghost">✕</button>
+      </div>
+      <p class="muted" style="margin-bottom:12px;">
+        Permissions for <strong id="admin-pol-user-email">—</strong>
+      </p>
+      <form id="admin-user-policy-form" class="stack-form">
+        <input id="admin-pol-user-id" type="hidden" />
+        <label class="checkbox-row auth-box">
+          <input id="admin-pol-public-scan" type="checkbox" />
+          <span><strong>Allow Public IP / Hostname Scans</strong> (uncheck to restrict to local/private only)</span>
+        </label>
+        <div class="two-col">
+          <div class="form-group">
+            <label for="admin-pol-max-ports">Max Ports / Scan (0 = unlimited)</label>
+            <input id="admin-pol-max-ports" type="number" min="0" max="65535" value="0" required />
+          </div>
+          <div class="form-group">
+            <label for="admin-pol-daily-scans">Daily Scan Limit (0 = unlimited)</label>
+            <input id="admin-pol-daily-scans" type="number" min="0" max="10000" value="0" required />
+          </div>
+        </div>
+        <div class="btn-row" style="justify-content:flex-end;">
+          <button type="button" id="admin-policy-cancel-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save User Policy</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/app.js', v='16') }}"></script>
 </body>
 </html>

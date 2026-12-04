@@ -71,6 +71,9 @@ DEFAULT_SETTINGS = {
     "auth_passcode_hash": "",
     "webhook_url": "",
     "sound_alerts": True,
+    "require_admin_approval": False,
+    "maintenance_mode": False,
+    "maintenance_message": "NetGuard is currently under scheduled maintenance. Please check back shortly.",
 }
 
 COMMON_SERVICES = {

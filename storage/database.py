@@ -2,10 +2,13 @@
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
+import secrets
 import sqlite3
+import string
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -22,6 +25,7 @@ from config import (
     MIN_TIMEOUT_SEC,
 )
 from scanner.insights import calculate_exposure_score
+from scanner.totp import build_otpauth_uri, generate_totp_secret, verify_totp
 
 
 MAX_FAILED_ATTEMPTS = 5
@@ -62,6 +66,7 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS scans (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER DEFAULT NULL,
                     scan_uuid TEXT UNIQUE NOT NULL,
                     input_target TEXT NOT NULL,
                     target_ip TEXT NOT NULL,
@@ -103,6 +108,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS activity_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER DEFAULT NULL,
                     level TEXT NOT NULL,
                     action TEXT NOT NULL,
                     message TEXT NOT NULL,
@@ -111,6 +117,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS schedules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER DEFAULT NULL,
                     target TEXT NOT NULL,
                     port_spec TEXT NOT NULL,
                     protocol TEXT NOT NULL DEFAULT 'TCP',
@@ -134,8 +141,35 @@ class Database:
                     security_answer_hash TEXT NOT NULL DEFAULT '',
                     failed_attempts INTEGER NOT NULL DEFAULT 0,
                     locked_until INTEGER NOT NULL DEFAULT 0,
+                    is_approved INTEGER NOT NULL DEFAULT 1,
+                    is_blocked INTEGER NOT NULL DEFAULT 0,
+                    totp_secret TEXT NOT NULL DEFAULT '',
+                    totp_enabled INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at TEXT,
+                    allow_public_scan INTEGER NOT NULL DEFAULT 1,
+                    max_ports_limit INTEGER NOT NULL DEFAULT 0,
+                    daily_scan_limit INTEGER NOT NULL DEFAULT 0,
                     last_login_at TEXT,
                     login_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ip_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ip_pattern TEXT NOT NULL,
+                    rule_type TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS guest_codes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code_label TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    max_uses INTEGER NOT NULL DEFAULT 5,
+                    used_count INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
 
@@ -159,6 +193,17 @@ class Database:
                 conn.execute("ALTER TABLE scans ADD COLUMN protocol TEXT NOT NULL DEFAULT 'TCP'")
             if "note" not in existing_cols:
                 conn.execute("ALTER TABLE scans ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+            if "user_id" not in existing_cols:
+                conn.execute("ALTER TABLE scans ADD COLUMN user_id INTEGER DEFAULT NULL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_scans_user_id ON scans(user_id)")
+
+            sched_cols = {row["name"] for row in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+            if "user_id" not in sched_cols:
+                conn.execute("ALTER TABLE schedules ADD COLUMN user_id INTEGER DEFAULT NULL")
+
+            log_cols = {row["name"] for row in conn.execute("PRAGMA table_info(activity_logs)").fetchall()}
+            if "user_id" not in log_cols:
+                conn.execute("ALTER TABLE activity_logs ADD COLUMN user_id INTEGER DEFAULT NULL")
 
             user_cols = {
                 row["name"]
@@ -176,6 +221,22 @@ class Database:
                 conn.execute("ALTER TABLE users ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0")
             if "locked_until" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN locked_until INTEGER NOT NULL DEFAULT 0")
+            if "is_approved" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN is_approved INTEGER NOT NULL DEFAULT 1")
+            if "is_blocked" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0")
+            if "totp_secret" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''")
+            if "totp_enabled" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0")
+            if "last_seen_at" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN last_seen_at TEXT")
+            if "allow_public_scan" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN allow_public_scan INTEGER NOT NULL DEFAULT 1")
+            if "max_ports_limit" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN max_ports_limit INTEGER NOT NULL DEFAULT 0")
+            if "daily_scan_limit" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN daily_scan_limit INTEGER NOT NULL DEFAULT 0")
 
             for key, val in DEFAULT_SETTINGS.items():
                 conn.execute(
@@ -200,6 +261,8 @@ class Database:
                 "super_admin_username",
                 "admin_failed_attempts",
                 "admin_locked_until",
+                "admin_totp_secret",
+                "admin_totp_enabled",
             ):
                 result.pop(secret_key, None)
         return result
@@ -284,6 +347,8 @@ class Database:
             "super_admin_username",
             "admin_failed_attempts",
             "admin_locked_until",
+            "admin_totp_secret",
+            "admin_totp_enabled",
         ):
             current.pop(secret_key, None)
         return current
@@ -349,6 +414,8 @@ class Database:
 
         pw_hash = self._hash_passcode(raw_pw)
         ans_hash = self._hash_passcode(clean_answer) if clean_answer else ""
+        require_approval = bool(self.get_settings().get("require_admin_approval", False))
+        approved_val = 0 if require_approval else 1
         now = datetime.now(timezone.utc).isoformat()
         with self._session() as conn:
             if self.is_super_admin_username(clean_email):
@@ -360,11 +427,11 @@ class Database:
                 """
                 INSERT INTO users (
                     email, first_name, last_name, password_hash,
-                    security_question, security_answer_hash, created_at
+                    security_question, security_answer_hash, is_approved, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_email, clean_first[:60], clean_last[:60], pw_hash, clean_question, ans_hash, now),
+                (clean_email, clean_first[:60], clean_last[:60], pw_hash, clean_question, ans_hash, approved_val, now),
             )
             user_id = int(cur.lastrowid)
         return self.get_user(user_id)
@@ -380,7 +447,8 @@ class Database:
             row = conn.execute(
                 """
                 SELECT id, email, first_name, last_name, password_hash,
-                       failed_attempts, locked_until, created_at
+                       failed_attempts, locked_until, is_approved, is_blocked,
+                       totp_enabled, created_at
                 FROM users WHERE email = ?
                 """,
                 (clean_email,),
@@ -415,28 +483,69 @@ class Database:
                     )
                     return None
             else:
-                now_iso = datetime.now(timezone.utc).isoformat()
-                conn.execute(
-                    """
-                    UPDATE users
-                    SET last_login_at = ?, login_count = login_count + 1,
-                        failed_attempts = 0, locked_until = 0
-                    WHERE id = ?
-                    """,
-                    (now_iso, row["id"]),
-                )
+                if int(row["is_blocked"] or 0) == 1:
+                    raise PermissionError("Your account has been suspended by the Super Admin.")
+                if (1 if row["is_approved"] is None else int(row["is_approved"])) == 0:
+                    raise PermissionError("Your account is pending Super Admin approval.")
+                # If 2FA is enabled, wait until TOTP verification before counting login
+                if not int(row["totp_enabled"] or 0):
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET last_login_at = ?, last_seen_at = ?, login_count = login_count + 1,
+                            failed_attempts = 0, locked_until = 0
+                        WHERE id = ?
+                        """,
+                        (now_iso, now_iso, row["id"]),
+                    )
         if lock_error is not None:
             raise lock_error
         return self.get_user(row["id"])
 
+    def complete_user_2fa_login(self, user_id: int) -> Optional[Dict[str, object]]:
+        """Record successful login timestamps after 2FA code verification."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._session() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET last_login_at = ?, last_seen_at = ?, login_count = login_count + 1,
+                    failed_attempts = 0, locked_until = 0
+                WHERE id = ?
+                """,
+                (now_iso, now_iso, int(user_id)),
+            )
+        return self.get_user(user_id)
+
+    def touch_user_seen(self, user_id: int) -> None:
+        """Update last_seen_at timestamp for live online status."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._session() as conn:
+            conn.execute("UPDATE users SET last_seen_at = ? WHERE id = ?", (now_iso, int(user_id)))
+
+    @staticmethod
+    def _is_online(last_seen_at: Optional[str]) -> bool:
+        if not last_seen_at:
+            return False
+        try:
+            dt = datetime.fromisoformat(str(last_seen_at))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - dt).total_seconds() <= 120
+        except ValueError:
+            return False
+
     def get_user(self, user_id: Optional[int]) -> Optional[Dict[str, object]]:
-        """Return safe user profile dict by ID without password or answer hashes."""
+        """Return safe user profile dict by ID without password, TOTP secret, or answer hashes."""
         if not user_id:
             return None
         with self._session() as conn:
             row = conn.execute(
                 """
                 SELECT id, email, first_name, last_name, security_question,
+                       is_approved, is_blocked, totp_enabled, last_seen_at,
+                       allow_public_scan, max_ports_limit, daily_scan_limit,
                        last_login_at, login_count, created_at
                 FROM users WHERE id = ?
                 """,
@@ -446,6 +555,13 @@ class Database:
                 return None
             data = dict(row)
             data["has_security_question"] = bool(data.get("security_question"))
+            data["is_approved"] = bool(int(data.get("is_approved") if data.get("is_approved") is not None else 1))
+            data["is_blocked"] = bool(int(data.get("is_blocked") or 0))
+            data["totp_enabled"] = bool(int(data.get("totp_enabled") or 0))
+            data["allow_public_scan"] = bool(int(data.get("allow_public_scan") if data.get("allow_public_scan") is not None else 1))
+            data["max_ports_limit"] = int(data.get("max_ports_limit") or 0)
+            data["daily_scan_limit"] = int(data.get("daily_scan_limit") or 0)
+            data["is_online"] = self._is_online(data.get("last_seen_at"))
             return data
 
     def get_user_security_question(self, email: str) -> Optional[Dict[str, object]]:
@@ -701,14 +817,25 @@ class Database:
             users = []
             for r in conn.execute(
                 """
-                SELECT id, email, first_name, last_name, security_question,
-                       locked_until, last_login_at, login_count, created_at
-                FROM users ORDER BY id DESC
+                SELECT u.id, u.email, u.first_name, u.last_name, u.security_question,
+                       u.locked_until, u.is_approved, u.is_blocked, u.totp_enabled, u.last_seen_at,
+                       u.allow_public_scan, u.max_ports_limit, u.daily_scan_limit,
+                       u.last_login_at, u.login_count, u.created_at,
+                       (SELECT COUNT(*) FROM scans s WHERE s.user_id = u.id) AS scan_count,
+                       (SELECT s.target_ip FROM scans s WHERE s.user_id = u.id ORDER BY s.id DESC LIMIT 1) AS last_scan_target
+                FROM users u ORDER BY u.id DESC
                 """
             ).fetchall():
                 u = dict(r)
                 u["has_security_question"] = bool(u.get("security_question"))
                 u["is_locked"] = int(u.get("locked_until") or 0) > now_ts
+                u["is_approved"] = bool(int(u.get("is_approved") if u.get("is_approved") is not None else 1))
+                u["is_blocked"] = bool(int(u.get("is_blocked") or 0))
+                u["totp_enabled"] = bool(int(u.get("totp_enabled") or 0))
+                u["allow_public_scan"] = bool(int(u.get("allow_public_scan") if u.get("allow_public_scan") is not None else 1))
+                u["max_ports_limit"] = int(u.get("max_ports_limit") or 0)
+                u["daily_scan_limit"] = int(u.get("daily_scan_limit") or 0)
+                u["is_online"] = self._is_online(u.get("last_seen_at"))
                 users.append(u)
             visits = [
                 dict(r)
@@ -758,9 +885,62 @@ class Database:
                 ).fetchone()["c"]
             )
 
+            user_scans = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT s.id, s.user_id, s.target_ip, s.hostname, s.port_spec,
+                           s.protocol, s.open_count, s.status, s.duration_sec, s.created_at,
+                           COALESCE(u.email, 'Owner / Super Admin') AS user_email,
+                           COALESCE(u.first_name || ' ' || u.last_name, 'Super Admin') AS user_name
+                    FROM scans s
+                    LEFT JOIN users u ON u.id = s.user_id
+                    ORDER BY s.id DESC
+                    LIMIT 60
+                    """
+                ).fetchall()
+            ]
+
+            # 7-day analytics breakdown (UTC YYYY-MM-DD)
+            today_utc = datetime.now(timezone.utc).date()
+            day_keys = [(today_utc - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+            day_map = {d: {"date": d, "visits": 0, "logins": 0, "scans": 0, "alerts": 0} for d in day_keys}
+            since_iso = day_keys[0]
+            for r in conn.execute(
+                "SELECT substr(created_at, 1, 10) AS d, event, COUNT(*) AS c "
+                "FROM visit_logs WHERE substr(created_at, 1, 10) >= ? GROUP BY d, event",
+                (since_iso,),
+            ).fetchall():
+                d = r["d"]
+                if d not in day_map:
+                    continue
+                ev = str(r["event"] or "")
+                cnt = int(r["c"])
+                if ev == "PAGE_VISIT":
+                    day_map[d]["visits"] += cnt
+                elif ev in ("USER_LOGIN", "GUEST_LOGIN"):
+                    day_map[d]["logins"] += cnt
+                elif "FAILED" in ev or "LOCKED" in ev or ev == "IP_BLOCKED":
+                    day_map[d]["alerts"] += cnt
+            for r in conn.execute(
+                "SELECT substr(created_at, 1, 10) AS d, COUNT(*) AS c "
+                "FROM scans WHERE substr(created_at, 1, 10) >= ? GROUP BY d",
+                (since_iso,),
+            ).fetchall():
+                d = r["d"]
+                if d in day_map:
+                    day_map[d]["scans"] += int(r["c"])
+
+        ip_rules = self.list_ip_rules()
+        guest_codes = self.list_guest_codes()
+        settings = self.get_settings(include_secrets=False)
+        online_users = sum(1 for u in users if u.get("is_online"))
+
         return {
             "summary": {
                 "total_users": len(users),
+                "online_users": online_users,
+                "pending_users": sum(1 for u in users if not u.get("is_approved")),
                 "unique_visitors": unique_ips,
                 "total_visits": total_visits,
                 "total_logins": total_logins,
@@ -769,27 +949,361 @@ class Database:
             "users": users,
             "visitors_summary": visitors_summary,
             "visits": visits,
+            "user_scans": user_scans,
+            "ip_rules": ip_rules,
+            "guest_codes": guest_codes,
+            "daily_stats": [day_map[d] for d in day_keys],
+            "policy": {
+                "require_admin_approval": bool(settings.get("require_admin_approval", False)),
+                "maintenance_mode": bool(settings.get("maintenance_mode", False)),
+                "maintenance_message": str(settings.get("maintenance_message", "")),
+                "admin_totp_enabled": self.is_admin_2fa_enabled(),
+            },
         }
 
-    def delete_user(self, user_id: int) -> bool:
-        """Remove a registered user account by ID."""
+    # User Moderation, Quotas, 2FA, IP Rules, and Temporary Guest Codes
+    def set_user_approval(self, user_id: int, approved: bool) -> Optional[Dict[str, object]]:
         with self._session() as conn:
+            cur = conn.execute(
+                "UPDATE users SET is_approved = ? WHERE id = ?",
+                (1 if approved else 0, int(user_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_user(user_id)
+
+    def set_user_blocked(self, user_id: int, blocked: bool) -> Optional[Dict[str, object]]:
+        with self._session() as conn:
+            cur = conn.execute(
+                "UPDATE users SET is_blocked = ? WHERE id = ?",
+                (1 if blocked else 0, int(user_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_user(user_id)
+
+    def unlock_user(self, user_id: int) -> Optional[Dict[str, object]]:
+        with self._session() as conn:
+            cur = conn.execute(
+                "UPDATE users SET failed_attempts = 0, locked_until = 0 WHERE id = ?",
+                (int(user_id),),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_user(user_id)
+
+    def update_user_policy(
+        self,
+        user_id: int,
+        allow_public_scan: bool,
+        max_ports_limit: int,
+        daily_scan_limit: int,
+    ) -> Optional[Dict[str, object]]:
+        max_ports = max(0, min(65535, int(max_ports_limit or 0)))
+        daily_limit = max(0, min(10000, int(daily_scan_limit or 0)))
+        with self._session() as conn:
+            cur = conn.execute(
+                """
+                UPDATE users
+                SET allow_public_scan = ?, max_ports_limit = ?, daily_scan_limit = ?
+                WHERE id = ?
+                """,
+                (1 if allow_public_scan else 0, max_ports, daily_limit, int(user_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_user(user_id)
+
+    def get_user_daily_scan_count(self, user_id: int) -> int:
+        today_prefix = datetime.now(timezone.utc).date().isoformat()
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM scans WHERE user_id = ? AND substr(created_at, 1, 10) = ?",
+                (int(user_id), today_prefix),
+            ).fetchone()
+            return int(row["c"])
+
+    def update_admin_policy(self, payload: Dict[str, object]) -> Dict[str, object]:
+        """Update global approval mode and maintenance mode settings."""
+        cur = self.get_settings(include_secrets=True)
+        if "require_admin_approval" in payload:
+            self._set_setting_pair("require_admin_approval", bool(payload["require_admin_approval"]))
+        if "maintenance_mode" in payload:
+            self._set_setting_pair("maintenance_mode", bool(payload["maintenance_mode"]))
+        if "maintenance_message" in payload:
+            msg = str(payload["maintenance_message"] or "").strip()[:240]
+            if not msg:
+                msg = "NetGuard is currently under scheduled maintenance. Please check back shortly."
+            self._set_setting_pair("maintenance_message", msg)
+        updated = self.get_settings(include_secrets=False)
+        return {
+            "require_admin_approval": bool(updated.get("require_admin_approval", False)),
+            "maintenance_mode": bool(updated.get("maintenance_mode", False)),
+            "maintenance_message": str(updated.get("maintenance_message", "")),
+            "admin_totp_enabled": self.is_admin_2fa_enabled(),
+        }
+
+    # 2FA (TOTP) for Users & Super Admin
+    def begin_user_2fa(self, user_id: int) -> Optional[Dict[str, str]]:
+        user = self.get_user(user_id)
+        if not user:
+            return None
+        secret = generate_totp_secret()
+        with self._session() as conn:
+            conn.execute(
+                "UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?",
+                (secret, int(user_id)),
+            )
+        return {
+            "secret": secret,
+            "otpauth_uri": build_otpauth_uri(str(user["email"]), secret, issuer="NetGuard"),
+        }
+
+    def confirm_user_2fa(self, user_id: int, otp_code: str) -> bool:
+        with self._session() as conn:
+            row = conn.execute("SELECT totp_secret FROM users WHERE id = ?", (int(user_id),)).fetchone()
+            if not row or not row["totp_secret"]:
+                return False
+            if not verify_totp(str(row["totp_secret"]), otp_code):
+                return False
+            conn.execute("UPDATE users SET totp_enabled = 1 WHERE id = ?", (int(user_id),))
+            return True
+
+    def disable_user_2fa(self, user_id: int, current_password: str) -> bool:
+        with self._session() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (int(user_id),)).fetchone()
+            if not row:
+                return False
+            if not self._verify_hash(current_password or "", row["password_hash"]):
+                raise PermissionError("Current password is incorrect.")
+            conn.execute("UPDATE users SET totp_secret = '', totp_enabled = 0 WHERE id = ?", (int(user_id),))
+            return True
+
+    def verify_user_totp(self, user_id: int, otp_code: str) -> bool:
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT totp_secret, totp_enabled FROM users WHERE id = ?",
+                (int(user_id),),
+            ).fetchone()
+        if not row or not int(row["totp_enabled"] or 0):
+            return False
+        return verify_totp(str(row["totp_secret"] or ""), otp_code)
+
+    def is_admin_2fa_enabled(self) -> bool:
+        s = self.get_settings(include_secrets=True)
+        return bool(s.get("admin_totp_enabled", False)) and bool(s.get("admin_totp_secret"))
+
+    def begin_admin_2fa(self) -> Dict[str, str]:
+        s = self.get_settings(include_secrets=True)
+        admin_user = str(s.get("super_admin_username") or "SuperAdmin")
+        secret = generate_totp_secret()
+        self._set_setting_pair("admin_totp_secret", secret)
+        self._set_setting_pair("admin_totp_enabled", False)
+        return {
+            "secret": secret,
+            "otpauth_uri": build_otpauth_uri(f"Admin:{admin_user}", secret, issuer="NetGuard"),
+        }
+
+    def confirm_admin_2fa(self, otp_code: str) -> bool:
+        s = self.get_settings(include_secrets=True)
+        secret = str(s.get("admin_totp_secret") or "")
+        if not secret or not verify_totp(secret, otp_code):
+            return False
+        self._set_setting_pair("admin_totp_enabled", True)
+        return True
+
+    def disable_admin_2fa(self, current_password: str) -> bool:
+        s = self.get_settings(include_secrets=True)
+        admin_user = str(s.get("super_admin_username") or "")
+        if self.authenticate_super_admin(admin_user, current_password) is None:
+            raise PermissionError("Current Super Admin password is incorrect.")
+        self._set_setting_pair("admin_totp_secret", "")
+        self._set_setting_pair("admin_totp_enabled", False)
+        return True
+
+    def verify_admin_totp(self, otp_code: str) -> bool:
+        s = self.get_settings(include_secrets=True)
+        if not bool(s.get("admin_totp_enabled", False)):
+            return False
+        return verify_totp(str(s.get("admin_totp_secret") or ""), otp_code)
+
+    # IP Whitelist / Blacklist Rules
+    def list_ip_rules(self) -> List[Dict[str, object]]:
+        with self._session() as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, ip_pattern, rule_type, note, created_at FROM ip_rules ORDER BY id DESC"
+                ).fetchall()
+            ]
+
+    def add_ip_rule(self, ip_pattern: str, rule_type: str, note: str = "") -> Dict[str, object]:
+        pattern = (ip_pattern or "").strip()
+        rtype = (rule_type or "").strip().lower()
+        if rtype not in ("block", "allow"):
+            raise ValueError("Rule type must be 'block' or 'allow'.")
+        try:
+            net = ipaddress.ip_network(pattern, strict=False)
+            normalized = str(net.network_address) if net.prefixlen == 32 and "/" not in pattern else str(net)
+        except ValueError as exc:
+            raise ValueError("Enter a valid IPv4 address or CIDR range (e.g. 192.168.1.50 or 192.168.1.0/24).") from exc
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._session() as conn:
+            cur = conn.execute(
+                "INSERT INTO ip_rules (ip_pattern, rule_type, note, created_at) VALUES (?, ?, ?, ?)",
+                (normalized, rtype, str(note or "").strip()[:120], now_iso),
+            )
+            rid = int(cur.lastrowid)
+            row = conn.execute("SELECT id, ip_pattern, rule_type, note, created_at FROM ip_rules WHERE id = ?", (rid,)).fetchone()
+            return dict(row)
+
+    def delete_ip_rule(self, rule_id: int) -> bool:
+        with self._session() as conn:
+            cur = conn.execute("DELETE FROM ip_rules WHERE id = ?", (int(rule_id),))
+            return cur.rowcount > 0
+
+    def check_ip_access(self, visitor_ip: str) -> Optional[str]:
+        """Return denial reason if visitor_ip is blocked or missing from non-empty allowlist."""
+        rules = self.list_ip_rules()
+        if not rules:
+            return None
+        try:
+            addr = ipaddress.ip_address((visitor_ip or "").strip())
+        except ValueError:
+            return None
+
+        allow_rules = [r for r in rules if r["rule_type"] == "allow"]
+        block_rules = [r for r in rules if r["rule_type"] == "block"]
+
+        for r in block_rules:
+            try:
+                if addr in ipaddress.ip_network(str(r["ip_pattern"]), strict=False):
+                    return f"Access denied: IP {visitor_ip} is blocked by administrator."
+            except ValueError:
+                continue
+
+        if allow_rules:
+            allowed = False
+            for r in allow_rules:
+                try:
+                    if addr in ipaddress.ip_network(str(r["ip_pattern"]), strict=False):
+                        allowed = True
+                        break
+                except ValueError:
+                    continue
+            if not allowed:
+                return f"Access denied: IP {visitor_ip} is not in the administrator allowlist."
+        return None
+
+    # Temporary Guest Access Codes
+    def list_guest_codes(self) -> List[Dict[str, object]]:
+        now_ts = int(time.time())
+        with self._session() as conn:
+            out = []
+            for r in conn.execute(
+                "SELECT id, code_label, max_uses, used_count, expires_at, active, created_at "
+                "FROM guest_codes ORDER BY id DESC LIMIT 50"
+            ).fetchall():
+                item = dict(r)
+                item["active"] = bool(int(item.get("active") or 0))
+                item["is_expired"] = int(item.get("expires_at") or 0) <= now_ts
+                item["expires_iso"] = datetime.fromtimestamp(int(item["expires_at"]), tz=timezone.utc).isoformat()
+                out.append(item)
+            return out
+
+    def create_guest_code(self, label: str, minutes_valid: int = 60, max_uses: int = 5) -> Dict[str, object]:
+        clean_label = (label or "").strip()[:60] or "Temporary Guest"
+        mins = max(1, min(10080, int(minutes_valid or 60)))
+        uses = max(1, min(1000, int(max_uses or 5)))
+        alphabet = string.ascii_uppercase + string.digits
+        pin = "NG-" + "".join(secrets.choice(alphabet) for _ in range(6))
+        code_hash = self._hash_passcode(pin)
+        now_ts = int(time.time())
+        exp_ts = now_ts + (mins * 60)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO guest_codes (code_label, code_hash, max_uses, used_count, expires_at, active, created_at)
+                VALUES (?, ?, ?, 0, ?, 1, ?)
+                """,
+                (clean_label, code_hash, uses, exp_ts, now_iso),
+            )
+            cid = int(cur.lastrowid)
+        rec = next((c for c in self.list_guest_codes() if c["id"] == cid), None)
+        return {"pin": pin, "code": rec}
+
+    def delete_guest_code(self, code_id: int) -> bool:
+        with self._session() as conn:
+            cur = conn.execute("DELETE FROM guest_codes WHERE id = ?", (int(code_id),))
+            return cur.rowcount > 0
+
+    def verify_guest_code(self, pin: str) -> Optional[Dict[str, object]]:
+        clean_pin = (pin or "").strip().upper()
+        if not clean_pin:
+            return None
+        now_ts = int(time.time())
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT id, code_label, code_hash, max_uses, used_count, expires_at, active "
+                "FROM guest_codes WHERE active = 1 AND expires_at > ? ORDER BY id DESC",
+                (now_ts,),
+            ).fetchall()
+            for r in rows:
+                if int(r["used_count"]) >= int(r["max_uses"]):
+                    continue
+                if self._verify_hash(clean_pin, str(r["code_hash"])):
+                    conn.execute(
+                        "UPDATE guest_codes SET used_count = used_count + 1 WHERE id = ?",
+                        (r["id"],),
+                    )
+                    return {
+                        "id": int(r["id"]),
+                        "code_label": str(r["code_label"]),
+                        "expires_at": int(r["expires_at"]),
+                    }
+        return None
+
+    def is_guest_code_valid(self, code_id: int) -> bool:
+        now_ts = int(time.time())
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT active, expires_at FROM guest_codes WHERE id = ?",
+                (int(code_id),),
+            ).fetchone()
+            return bool(row and int(row["active"] or 0) == 1 and int(row["expires_at"] or 0) > now_ts)
+
+    def clear_visit_logs(self) -> int:
+        """Delete all recorded visitor and access tracking logs."""
+        with self._session() as conn:
+            cur = conn.execute("DELETE FROM visit_logs")
+            return cur.rowcount
+
+    def delete_user(self, user_id: int) -> bool:
+        """Remove a registered user account and its owned schedules/logs."""
+        with self._session() as conn:
+            conn.execute("DELETE FROM schedules WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM activity_logs WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM scans WHERE user_id = ?", (user_id,))
             cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
             return cur.rowcount > 0
 
-    def save_scan(self, scan_data: Dict[str, object]) -> int:
+    def save_scan(self, scan_data: Dict[str, object], user_id: Optional[int] = None) -> int:
         """Persist a completed or stopped scan and its port rows, returning DB ID."""
+        resolved_uid = int(user_id) if user_id is not None else scan_data.get("user_id")
         with self._session() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO scans (
-                    scan_uuid, input_target, target_ip, hostname, port_spec,
+                    user_id, scan_uuid, input_target, target_ip, hostname, port_spec,
                     protocol, speed, timeout, max_workers, status, total_ports, scanned_ports,
                     open_count, closed_count, filtered_count, unknown_count,
                     duration_sec, insights_json, note, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    resolved_uid,
                     scan_data["scan_id"],
                     scan_data["input_target"],
                     scan_data["target_ip"],
@@ -837,27 +1351,33 @@ class Database:
                 )
             return db_id
 
-    def list_scans(self, limit: int = 100) -> List[Dict[str, object]]:
-        """Return scan history summaries ordered newest first."""
+    def list_scans(self, limit: int = 100, user_id: Optional[int] = None) -> List[Dict[str, object]]:
+        """Return scan history summaries ordered newest first (scoped by user_id when set)."""
         with self._session() as conn:
+            where_sql = "WHERE user_id = ?" if user_id is not None else ""
+            params = (int(user_id), limit) if user_id is not None else (limit,)
             rows = conn.execute(
-                """
-                SELECT id, scan_uuid, input_target, target_ip, hostname, port_spec,
+                f"""
+                SELECT id, user_id, scan_uuid, input_target, target_ip, hostname, port_spec,
                        protocol, speed, timeout, max_workers, status, total_ports, scanned_ports,
                        open_count, closed_count, filtered_count, unknown_count,
                        duration_sec, note, created_at
                 FROM scans
+                {where_sql}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                params,
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def get_scan(self, scan_id: int) -> Optional[Dict[str, object]]:
+    def get_scan(self, scan_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, object]]:
         """Return a single scan record with its port results and insights."""
         with self._session() as conn:
-            row = conn.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM scans WHERE id = ? AND user_id = ?", (scan_id, int(user_id))).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
             if row is None:
                 return None
 
@@ -880,17 +1400,28 @@ class Database:
             scan_dict["exposure"] = calculate_exposure_score(scan_dict["ports"])
             return scan_dict
 
-    def update_scan_note(self, scan_id: int, note: str) -> bool:
+    def update_scan_note(self, scan_id: int, note: str, user_id: Optional[int] = None) -> bool:
         """Update custom user note/tag on a saved scan."""
         clean_note = (note or "").strip()[:160]
         with self._session() as conn:
-            cur = conn.execute("UPDATE scans SET note = ? WHERE id = ?", (clean_note, scan_id))
+            if user_id is not None:
+                cur = conn.execute(
+                    "UPDATE scans SET note = ? WHERE id = ? AND user_id = ?",
+                    (clean_note, scan_id, int(user_id)),
+                )
+            else:
+                cur = conn.execute("UPDATE scans SET note = ? WHERE id = ?", (clean_note, scan_id))
             return cur.rowcount > 0
 
-    def compare_scans(self, base_id: int, target_id: int) -> Optional[Dict[str, object]]:
+    def compare_scans(
+        self,
+        base_id: int,
+        target_id: int,
+        user_id: Optional[int] = None,
+    ) -> Optional[Dict[str, object]]:
         """Compare two saved scans and classify port state changes."""
-        base_scan = self.get_scan(base_id)
-        target_scan = self.get_scan(target_id)
+        base_scan = self.get_scan(base_id, user_id=user_id)
+        target_scan = self.get_scan(target_id, user_id=user_id)
         if base_scan is None or target_scan is None:
             return None
 
@@ -953,43 +1484,55 @@ class Database:
             "status_changed": status_changed,
         }
 
-    def delete_scan(self, scan_id: int) -> bool:
-        """Delete a single scan record by ID."""
+    def delete_scan(self, scan_id: int, user_id: Optional[int] = None) -> bool:
+        """Delete a single scan record by ID (scoped to user_id when set)."""
         with self._session() as conn:
-            cur = conn.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
+            if user_id is not None:
+                cur = conn.execute("DELETE FROM scans WHERE id = ? AND user_id = ?", (scan_id, int(user_id)))
+            else:
+                cur = conn.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
             return cur.rowcount > 0
 
-    def clear_history(self) -> int:
-        """Delete all stored scan records."""
+    def clear_history(self, user_id: Optional[int] = None) -> int:
+        """Delete stored scan records (scoped to user_id when set)."""
         with self._session() as conn:
-            cur = conn.execute("DELETE FROM scans")
+            if user_id is not None:
+                cur = conn.execute("DELETE FROM scans WHERE user_id = ?", (int(user_id),))
+            else:
+                cur = conn.execute("DELETE FROM scans")
             return cur.rowcount
 
-    def get_dashboard_stats(self) -> Dict[str, object]:
+    def get_dashboard_stats(self, user_id: Optional[int] = None) -> Dict[str, object]:
         """Aggregate totals and latest scan metadata for the Home dashboard."""
+        where_sql = "WHERE user_id = ?" if user_id is not None else ""
+        params = (int(user_id),) if user_id is not None else ()
         with self._session() as conn:
             agg = conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total_scans,
                     COALESCE(SUM(open_count), 0) AS total_open_ports,
                     COALESCE(SUM(scanned_ports), 0) AS total_ports_scanned
                 FROM scans
-                """
+                {where_sql}
+                """,
+                params,
             ).fetchone()
 
             last_scan = conn.execute(
-                """
+                f"""
                 SELECT id, input_target, target_ip, hostname, status,
                        open_count, closed_count, filtered_count,
                        scanned_ports, duration_sec, created_at
                 FROM scans
+                {where_sql}
                 ORDER BY id DESC
                 LIMIT 1
-                """
+                """,
+                params,
             ).fetchone()
 
-            recent = self.list_scans(limit=5)
+            recent = self.list_scans(limit=5, user_id=user_id)
             return {
                 "total_scans": int(agg["total_scans"]),
                 "total_open_ports": int(agg["total_open_ports"]),
@@ -998,32 +1541,46 @@ class Database:
                 "recent_scans": recent,
             }
 
-    def add_log(self, level: str, action: str, message: str) -> None:
+    def add_log(self, level: str, action: str, message: str, user_id: Optional[int] = None) -> None:
         """Record an audit/activity log entry."""
         now = datetime.now(timezone.utc).isoformat()
         with self._session() as conn:
             conn.execute(
-                "INSERT INTO activity_logs (level, action, message, created_at) VALUES (?, ?, ?, ?)",
-                (level.upper(), action, message, now),
+                "INSERT INTO activity_logs (user_id, level, action, message, created_at) VALUES (?, ?, ?, ?, ?)",
+                (int(user_id) if user_id is not None else None, level.upper(), action, message, now),
             )
 
-    def get_logs(self, limit: int = 50) -> List[Dict[str, object]]:
+    def get_logs(self, limit: int = 50, user_id: Optional[int] = None) -> List[Dict[str, object]]:
         """Return recent activity log entries."""
         with self._session() as conn:
-            rows = conn.execute(
-                "SELECT id, level, action, message, created_at FROM activity_logs ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT id, level, action, message, created_at FROM activity_logs "
+                    "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                    (int(user_id), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, level, action, message, created_at FROM activity_logs ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_recent_alerts(self, since_id: int = 0) -> List[Dict[str, object]]:
+    def get_recent_alerts(self, since_id: int = 0, user_id: Optional[int] = None) -> List[Dict[str, object]]:
         """Return monitor alert log entries newer than since_id."""
         with self._session() as conn:
-            rows = conn.execute(
-                "SELECT id, level, action, message, created_at FROM activity_logs "
-                "WHERE action = 'MONITOR_ALERT' AND id > ? ORDER BY id DESC LIMIT 20",
-                (since_id,),
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT id, level, action, message, created_at FROM activity_logs "
+                    "WHERE action = 'MONITOR_ALERT' AND id > ? AND user_id = ? ORDER BY id DESC LIMIT 20",
+                    (since_id, int(user_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, level, action, message, created_at FROM activity_logs "
+                    "WHERE action = 'MONITOR_ALERT' AND id > ? ORDER BY id DESC LIMIT 20",
+                    (since_id,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     # Scheduled monitoring CRUD
@@ -1034,6 +1591,7 @@ class Database:
         protocol: str,
         speed: str,
         interval_minutes: int,
+        user_id: Optional[int] = None,
     ) -> Dict[str, object]:
         now = datetime.now(timezone.utc)
         next_run = (now + timedelta(minutes=interval_minutes)).isoformat()
@@ -1041,38 +1599,68 @@ class Database:
             cur = conn.execute(
                 """
                 INSERT INTO schedules (
-                    target, port_spec, protocol, speed, interval_minutes,
+                    user_id, target, port_spec, protocol, speed, interval_minutes,
                     enabled, next_run_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (target, port_spec, protocol.upper(), speed, interval_minutes, next_run, now.isoformat()),
+                (
+                    int(user_id) if user_id is not None else None,
+                    target,
+                    port_spec,
+                    protocol.upper(),
+                    speed,
+                    interval_minutes,
+                    next_run,
+                    now.isoformat(),
+                ),
             )
             sched_id = int(cur.lastrowid)
-        return self.get_schedule(sched_id)
+        return self.get_schedule(sched_id, user_id=user_id)
 
-    def get_schedule(self, sched_id: int) -> Optional[Dict[str, object]]:
+    def get_schedule(self, sched_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, object]]:
         with self._session() as conn:
-            row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM schedules WHERE id = ? AND user_id = ?",
+                    (sched_id, int(user_id)),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone()
             return dict(row) if row else None
 
-    def list_schedules(self) -> List[Dict[str, object]]:
+    def list_schedules(self, user_id: Optional[int] = None) -> List[Dict[str, object]]:
         with self._session() as conn:
-            rows = conn.execute("SELECT * FROM schedules ORDER BY id DESC").fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM schedules WHERE user_id = ? ORDER BY id DESC",
+                    (int(user_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM schedules ORDER BY id DESC").fetchall()
             return [dict(r) for r in rows]
 
-    def update_schedule(self, sched_id: int, enabled: bool) -> Optional[Dict[str, object]]:
+    def update_schedule(self, sched_id: int, enabled: bool, user_id: Optional[int] = None) -> Optional[Dict[str, object]]:
         with self._session() as conn:
-            cur = conn.execute(
-                "UPDATE schedules SET enabled = ? WHERE id = ?",
-                (1 if enabled else 0, sched_id),
-            )
+            if user_id is not None:
+                cur = conn.execute(
+                    "UPDATE schedules SET enabled = ? WHERE id = ? AND user_id = ?",
+                    (1 if enabled else 0, sched_id, int(user_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE schedules SET enabled = ? WHERE id = ?",
+                    (1 if enabled else 0, sched_id),
+                )
             if cur.rowcount == 0:
                 return None
-        return self.get_schedule(sched_id)
+        return self.get_schedule(sched_id, user_id=user_id)
 
-    def delete_schedule(self, sched_id: int) -> bool:
+    def delete_schedule(self, sched_id: int, user_id: Optional[int] = None) -> bool:
         with self._session() as conn:
-            cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
+            if user_id is not None:
+                cur = conn.execute("DELETE FROM schedules WHERE id = ? AND user_id = ?", (sched_id, int(user_id)))
+            else:
+                cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
             return cur.rowcount > 0
 
     def get_due_schedules(self) -> List[Dict[str, object]]:

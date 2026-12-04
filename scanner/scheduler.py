@@ -70,9 +70,10 @@ class ScanScheduler:
             return None
 
         prev_open = sched.get("last_open_count")
+        owner_uid = sched.get("user_id")
 
         def on_done(snap: Dict[str, object]) -> Optional[int]:
-            db_id = self.db.save_scan(snap)
+            db_id = self.db.save_scan(snap, user_id=owner_uid)
             new_open = int(snap["open_count"])
             self.db.mark_schedule_run(
                 int(sched["id"]),
@@ -85,7 +86,7 @@ class ScanScheduler:
                     f"Schedule #{sched['id']} ({snap['target_ip']}): open ports changed "
                     f"from {prev_open} to {new_open} (Scan #{db_id})"
                 )
-                self.db.add_log("WARN", "MONITOR_ALERT", alert_msg)
+                self.db.add_log("WARN", "MONITOR_ALERT", alert_msg, user_id=owner_uid)
                 webhook_url = str(settings.get("webhook_url", "") or "").strip()
                 if webhook_url:
                     self._send_webhook(webhook_url, alert_msg)
@@ -94,6 +95,7 @@ class ScanScheduler:
                     "INFO",
                     "SCHEDULE_RUN",
                     f"Schedule #{sched['id']} completed on {snap['target_ip']} (Open={new_open}, Scan #{db_id})",
+                    user_id=owner_uid,
                 )
             return db_id
 
@@ -106,6 +108,7 @@ class ScanScheduler:
             timeout=resolved_timeout,
             max_workers=resolved_workers,
             note=f"Scheduled Monitor #{sched['id']}",
+            owner_user_id=owner_uid,
             on_complete=on_done,
         )
         self.scan_manager.register(job)
