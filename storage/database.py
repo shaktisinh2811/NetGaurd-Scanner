@@ -263,6 +263,16 @@ class Database:
         """Create tables if missing and seed default settings."""
         with self._session() as conn:
             if self.backend == "postgres":
+                if hasattr(conn._raw, "pgconn"):
+                    chk = conn.execute(
+                        "SELECT COUNT(*) AS mig_ok FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND ("
+                        "(table_name = 'guest_requests' AND column_name = 'request_token') OR "
+                        "(table_name = 'users' AND column_name = 'daily_scan_limit') OR "
+                        "(table_name = 'settings' AND column_name = 'key'))"
+                    ).fetchone()
+                    if chk and int(chk["mig_ok"] or 0) == 3:
+                        return
                 conn.execute("SELECT pg_advisory_xact_lock(728194)")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -474,16 +484,14 @@ class Database:
                 [(key, json.dumps(val)) for key, val in DEFAULT_SETTINGS.items()],
             )
 
-    def get_settings(self, include_secrets: bool = False) -> Dict[str, object]:
-        """Return persisted settings merged with defaults (hiding passcode hash by default)."""
+    @staticmethod
+    def _parse_settings_rows(rows, include_secrets: bool = False) -> Dict[str, object]:
         result = dict(DEFAULT_SETTINGS)
-        with self._session() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
-            for row in rows:
-                try:
-                    result[row["key"]] = json.loads(row["value"])
-                except json.JSONDecodeError:
-                    result[row["key"]] = row["value"]
+        for row in rows:
+            try:
+                result[row["key"]] = json.loads(row["value"])
+            except json.JSONDecodeError:
+                result[row["key"]] = row["value"]
         if not include_secrets:
             for secret_key in (
                 "auth_passcode_hash",
@@ -496,6 +504,62 @@ class Database:
             ):
                 result.pop(secret_key, None)
         return result
+
+    def get_settings(self, include_secrets: bool = False) -> Dict[str, object]:
+        """Return persisted settings merged with defaults (hiding passcode hash by default)."""
+        with self._session() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        return self._parse_settings_rows(rows, include_secrets=include_secrets)
+
+    def get_auth_status_snapshot(
+        self,
+        user_id: Optional[int] = None,
+        guest_code_id: Optional[int] = None,
+    ) -> Dict[str, object]:
+        """Fetch settings, user existence, and optional active user/guest in one session."""
+        now_ts = int(time.time())
+        with self._session() as conn:
+            settings = self._parse_settings_rows(
+                conn.execute("SELECT key, value FROM settings").fetchall(),
+                include_secrets=True,
+            )
+            has_users = bool(conn.execute("SELECT 1 FROM users LIMIT 1").fetchone())
+            user = None
+            if has_users and user_id:
+                row = conn.execute(
+                    """
+                    SELECT id, email, first_name, last_name, security_question,
+                           is_approved, is_blocked, totp_enabled, last_seen_at,
+                           allow_public_scan, max_ports_limit, daily_scan_limit,
+                           last_login_at, login_count, created_at
+                    FROM users WHERE id = ?
+                    """,
+                    (int(user_id),),
+                ).fetchone()
+                if row:
+                    user = dict(row)
+                    user["has_security_question"] = bool(user.get("security_question"))
+                    user["is_approved"] = bool(int(user.get("is_approved") if user.get("is_approved") is not None else 1))
+                    user["is_blocked"] = bool(int(user.get("is_blocked") or 0))
+                    user["totp_enabled"] = bool(int(user.get("totp_enabled") or 0))
+                    user["allow_public_scan"] = bool(int(user.get("allow_public_scan") if user.get("allow_public_scan") is not None else 1))
+                    user["max_ports_limit"] = int(user.get("max_ports_limit") or 0)
+                    user["daily_scan_limit"] = int(user.get("daily_scan_limit") or 0)
+                    user["is_online"] = self._is_online(user.get("last_seen_at"))
+            guest_active = False
+            if guest_code_id:
+                g_row = conn.execute(
+                    "SELECT active, expires_at FROM guest_codes WHERE id = ?",
+                    (int(guest_code_id),),
+                ).fetchone()
+                guest_active = bool(g_row and int(g_row["active"] or 0) == 1 and int(g_row["expires_at"] or 0) > now_ts)
+        return {
+            "settings": settings,
+            "has_users": has_users,
+            "has_admin": bool(settings.get("super_admin_username")) and bool(settings.get("super_admin_hash")),
+            "user": user,
+            "guest_active": guest_active,
+        }
 
     def update_settings(self, payload: Dict[str, object]) -> Dict[str, object]:
         """Validate and save user settings."""
@@ -1005,7 +1069,10 @@ class Database:
         user_ok = hmac.compare_digest((username or "").strip().lower(), stored_user.lower())
         pw_ok = self._verify_hash(password or "", stored_hash)
         if user_ok and pw_ok:
-            if enforce_lockout:
+            if enforce_lockout and (
+                int(s.get("admin_failed_attempts") or 0) != 0
+                or int(s.get("admin_locked_until") or 0) != 0
+            ):
                 self._set_setting_pair("admin_failed_attempts", 0)
                 self._set_setting_pair("admin_locked_until", 0)
             return stored_user
@@ -1083,13 +1150,19 @@ class Database:
                     "FROM visit_logs ORDER BY id DESC LIMIT 150"
                 ).fetchall()
             ]
-            total_visits = int(
-                conn.execute("SELECT COUNT(*) AS c FROM visit_logs WHERE event = 'PAGE_VISIT'").fetchone()["c"]
-            )
-            total_logins = int(
-                conn.execute("SELECT COUNT(*) AS c FROM visit_logs WHERE event = 'USER_LOGIN'").fetchone()["c"]
-            )
-            total_scans = int(conn.execute("SELECT COUNT(*) AS c FROM scans").fetchone()["c"])
+            counts_row = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM visit_logs WHERE event = 'PAGE_VISIT') AS total_visits,
+                    (SELECT COUNT(*) FROM visit_logs WHERE event = 'USER_LOGIN') AS total_logins,
+                    (SELECT COUNT(*) FROM scans) AS total_scans,
+                    (SELECT COUNT(DISTINCT visitor_ip || '|' || user_agent) FROM visit_logs) AS unique_ips
+                """
+            ).fetchone()
+            total_visits = int(counts_row["total_visits"] or 0)
+            total_logins = int(counts_row["total_logins"] or 0)
+            total_scans = int(counts_row["total_scans"] or 0)
+            unique_ips = int(counts_row["unique_ips"] or 0)
 
             visitors_summary = []
             for r in conn.execute(
@@ -1117,12 +1190,6 @@ class Database:
                 """
             ).fetchall():
                 visitors_summary.append(dict(r))
-
-            unique_ips = int(
-                conn.execute(
-                    "SELECT COUNT(DISTINCT visitor_ip || '|' || user_agent) AS c FROM visit_logs"
-                ).fetchone()["c"]
-            )
 
             user_scans = [
                 dict(r)
@@ -1170,10 +1237,14 @@ class Database:
                 if d in day_map:
                     day_map[d]["scans"] += int(r["c"])
 
-        ip_rules = self.list_ip_rules()
-        guest_codes = self.list_guest_codes()
-        guest_requests = self.list_guest_requests()
-        settings = self.get_settings(include_secrets=False)
+            ip_rules = self._ip_rules_from_conn(conn)
+            guest_codes = self._guest_codes_from_conn(conn, now_ts)
+            guest_requests = self._guest_requests_from_conn(conn)
+            settings = self._parse_settings_rows(
+                conn.execute("SELECT key, value FROM settings").fetchall(),
+                include_secrets=True,
+            )
+
         online_users = sum(1 for u in users if u.get("is_online"))
 
         return {
@@ -1199,7 +1270,7 @@ class Database:
                 "require_admin_approval": bool(settings.get("require_admin_approval", False)),
                 "maintenance_mode": bool(settings.get("maintenance_mode", False)),
                 "maintenance_message": str(settings.get("maintenance_message", "")),
-                "admin_totp_enabled": self.is_admin_2fa_enabled(),
+                "admin_totp_enabled": bool(settings.get("admin_totp_enabled", False)) and bool(settings.get("admin_totp_secret")),
             },
         }
 
@@ -1369,15 +1440,19 @@ class Database:
             return False
         return verify_totp(str(s.get("admin_totp_secret") or ""), otp_code)
 
+    @staticmethod
+    def _ip_rules_from_conn(conn) -> List[Dict[str, object]]:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, ip_pattern, rule_type, note, created_at FROM ip_rules ORDER BY id DESC"
+            ).fetchall()
+        ]
+
     # IP Whitelist / Blacklist Rules
     def list_ip_rules(self) -> List[Dict[str, object]]:
         with self._session() as conn:
-            return [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, ip_pattern, rule_type, note, created_at FROM ip_rules ORDER BY id DESC"
-                ).fetchall()
-            ]
+            return self._ip_rules_from_conn(conn)
 
     def add_ip_rule(self, ip_pattern: str, rule_type: str, note: str = "") -> Dict[str, object]:
         pattern = (ip_pattern or "").strip()
@@ -1438,21 +1513,25 @@ class Database:
                 return f"Access denied: IP {visitor_ip} is not in the administrator allowlist."
         return None
 
+    @staticmethod
+    def _guest_codes_from_conn(conn, now_ts: Optional[int] = None) -> List[Dict[str, object]]:
+        ts = now_ts if now_ts is not None else int(time.time())
+        out = []
+        for r in conn.execute(
+            "SELECT id, code_label, max_uses, used_count, expires_at, active, created_at "
+            "FROM guest_codes ORDER BY id DESC LIMIT 50"
+        ).fetchall():
+            item = dict(r)
+            item["active"] = bool(int(item.get("active") or 0))
+            item["is_expired"] = int(item.get("expires_at") or 0) <= ts
+            item["expires_iso"] = datetime.fromtimestamp(int(item["expires_at"]), tz=timezone.utc).isoformat()
+            out.append(item)
+        return out
+
     # Temporary Guest Access Codes
     def list_guest_codes(self) -> List[Dict[str, object]]:
-        now_ts = int(time.time())
         with self._session() as conn:
-            out = []
-            for r in conn.execute(
-                "SELECT id, code_label, max_uses, used_count, expires_at, active, created_at "
-                "FROM guest_codes ORDER BY id DESC LIMIT 50"
-            ).fetchall():
-                item = dict(r)
-                item["active"] = bool(int(item.get("active") or 0))
-                item["is_expired"] = int(item.get("expires_at") or 0) <= now_ts
-                item["expires_iso"] = datetime.fromtimestamp(int(item["expires_at"]), tz=timezone.utc).isoformat()
-                out.append(item)
-            return out
+            return self._guest_codes_from_conn(conn)
 
     def create_guest_code(self, label: str, minutes_valid: int = 60, max_uses: int = 5) -> Dict[str, object]:
         clean_label = (label or "").strip()[:60] or "Temporary Guest"
@@ -1553,18 +1632,22 @@ class Database:
             "created_at": now_iso,
         }
 
+    @staticmethod
+    def _guest_requests_from_conn(conn) -> List[Dict[str, object]]:
+        rows = conn.execute(
+            """
+            SELECT id, request_token, guest_name, guest_email, reason, visitor_ip,
+                   status, guest_code_id, approved_pin, created_at, resolved_at
+            FROM guest_requests
+            ORDER BY id DESC
+            LIMIT 50
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def list_guest_requests(self) -> List[Dict[str, object]]:
         with self._session() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, request_token, guest_name, guest_email, reason, visitor_ip,
-                       status, guest_code_id, approved_pin, created_at, resolved_at
-                FROM guest_requests
-                ORDER BY id DESC
-                LIMIT 50
-                """
-            ).fetchall()
-            return [dict(r) for r in rows]
+            return self._guest_requests_from_conn(conn)
 
     def get_guest_request_by_token(self, request_token: str) -> Optional[Dict[str, object]]:
         clean_token = (request_token or "").strip()

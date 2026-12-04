@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='19') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='20') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
-  <section id="welcome-screen" class="welcome-screen" aria-label="Welcome Screen">
+  <section id="welcome-screen" class="welcome-screen{{ ' hidden' if open_admin_portal else '' }}" aria-label="Welcome Screen">
     <div class="welcome-card">
       <div class="welcome-logo" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -233,7 +233,7 @@
   </section>
 
   <!-- Super Admin Login / One-Time Setup Screen -->
-  <section id="admin-auth-screen" class="welcome-screen hidden" aria-label="Super Admin Access">
+  <section id="admin-auth-screen" class="welcome-screen{{ '' if (open_admin_portal and not admin_already_authed) else ' hidden' }}" aria-label="Super Admin Access">
     <div class="welcome-card auth-card">
       <span id="admin-auth-badge" class="badge badge-amber">Owner Only</span>
       <h2 id="admin-auth-title" class="welcome-title">Super Admin Login</h2>
@@ -303,7 +303,7 @@
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <div id="main-app-shell" class="app-shell hidden">
+  <div id="main-app-shell" class="app-shell{{ '' if (open_admin_portal and admin_already_authed) else ' hidden' }}">
     <!-- Sidebar Navigation -->
     <aside class="sidebar">
       <div class="brand">
@@ -1521,6 +1521,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='19') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='20') }}"></script>
 </body>
 </html>

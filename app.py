@@ -121,7 +121,7 @@ def create_app(
             "/api/admin/login",
             "/api/admin/logout",
         )
-        if not is_admin and not is_admin_entry and not request.path.startswith("/api/admin/"):
+        if not is_admin and not is_admin_entry and not request.path.startswith("/api/admin/") and request.path != "/api/auth/status":
             ip_err = db.check_ip_access(vip)
             if ip_err:
                 _log_visit("IP_BLOCKED", user_email="", details=ip_err)
@@ -219,25 +219,33 @@ def create_app(
     @app.route("/")
     def index():
         _log_visit("PAGE_VISIT", details="Opened NetGuard web interface")
-        return render_template("index.html", open_admin_portal=False)
+        return render_template("index.html", open_admin_portal=False, admin_already_authed=False)
 
     @app.route("/admin")
     def admin_portal():
         _log_visit("PAGE_VISIT", details="Opened Super Admin portal")
-        return render_template("index.html", open_admin_portal=True)
+        return render_template(
+            "index.html",
+            open_admin_portal=True,
+            admin_already_authed=bool(session.get("is_super_admin", False)),
+        )
 
     @app.route("/api/auth/status", methods=["GET"])
     def api_auth_status():
-        settings = db.get_settings()
+        snap = db.get_auth_status_snapshot(
+            user_id=session.get("user_id"),
+            guest_code_id=session.get("guest_code_id"),
+        )
+        settings = snap["settings"]
         auth_enabled = bool(settings.get("auth_enabled", False))
-        has_users = db.has_users()
+        has_users = bool(snap["has_users"])
         is_admin = bool(session.get("is_super_admin", False))
         guest_cid = session.get("guest_code_id")
-        guest_active = bool(guest_cid and db.is_guest_code_valid(int(guest_cid)))
+        guest_active = bool(snap["guest_active"])
         if guest_cid and not guest_active:
             session.pop("guest_code_id", None)
             session.pop("guest_label", None)
-        user = db.get_user(session.get("user_id")) if has_users else None
+        user = snap["user"]
         if user and (user.get("is_blocked") or not user.get("is_approved", True)):
             session.pop("user_id", None)
             user = None
@@ -253,7 +261,7 @@ def create_app(
             "has_users": has_users,
             "user": user,
             "guest": {"label": session.get("guest_label")} if guest_active else None,
-            "has_admin": db.has_super_admin(),
+            "has_admin": bool(snap["has_admin"]),
             "is_super_admin": is_admin,
             "admin_username": session.get("admin_username") if is_admin else None,
             "auth_enabled": auth_enabled,

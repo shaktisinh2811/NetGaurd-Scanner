@@ -53,7 +53,10 @@ async function api(url, options = {}) {
     headers,
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && !url.startsWith("/api/auth/")) {
+  if (res.status === 401 && url.startsWith("/api/admin/") && url !== "/api/admin/login" && url !== "/api/admin/setup") {
+    state.isSuperAdmin = false;
+    showAdminAuthScreen();
+  } else if (res.status === 401 && !url.startsWith("/api/auth/") && !url.startsWith("/api/admin/")) {
     showLockScreen();
   }
   if (!res.ok) {
@@ -384,7 +387,7 @@ function switchView(viewName) {
         if (state.currentView === "admin" && state.isSuperAdmin && !document.getElementById("main-app-shell").classList.contains("hidden")) {
           loadAdminPanel();
         }
-      }, 10000);
+      }, 20000);
     }
   } else if (state.adminRefreshTimer) {
     clearInterval(state.adminRefreshTimer);
@@ -2076,12 +2079,12 @@ function initEvents() {
     adminAuthScreen.classList.add("hidden");
     lockScreen.classList.add("hidden");
     mainShell.classList.remove("hidden");
-    loadSettings();
     if (defaultView) {
       switchView(defaultView);
     } else {
       loadDashboard();
     }
+    loadSettings();
   };
 
   enterBtn.addEventListener("click", async () => {
@@ -2328,6 +2331,12 @@ function initEvents() {
     const password = document.getElementById("admin-login-pass").value;
     const remember = document.getElementById("admin-login-remember").checked;
     const otp_code = document.getElementById("admin-otp-code")?.value.trim() || "";
+    const submitBtn = document.getElementById("admin-login-submit-btn");
+    const origBtnText = submitBtn ? submitBtn.textContent : "Open Super Admin Panel →";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Signing in...";
+    }
     try {
       const res = await api("/api/admin/login", {
         method: "POST",
@@ -2356,6 +2365,11 @@ function initEvents() {
         startLockoutCountdown("admin-lockout-banner", "admin-login-submit-btn", err.lockedSeconds, "adminLockTimer");
       }
       showToast(err.message, "error");
+    } finally {
+      if (submitBtn && !state.adminLockTimer) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origBtnText;
+      }
     }
   });
 
@@ -2979,8 +2993,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       document.getElementById("auth-screen").classList.add("hidden");
       document.getElementById("admin-auth-screen").classList.add("hidden");
       document.getElementById("main-app-shell").classList.remove("hidden");
-      loadSettings();
       switchView("admin");
+      loadSettings();
     } else {
       showAdminAuthScreen();
     }
