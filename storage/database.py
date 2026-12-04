@@ -5,6 +5,7 @@ import hmac
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import sqlite3
@@ -103,11 +104,18 @@ class _PgConnection:
         self._raw = raw_conn
 
     def __enter__(self):
-        self._raw.__enter__()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        return self._raw.__exit__(exc_type, exc_val, exc_tb)
+        if getattr(self._raw, "closed", False):
+            return
+        if exc_type is not None:
+            try:
+                self._raw.rollback()
+            except Exception:
+                pass
+        else:
+            self._raw.commit()
 
     def close(self) -> None:
         self._raw.close()
@@ -178,23 +186,62 @@ class Database:
             self.backend = "postgres"
             self.database_url = resolved_url
             self.db_path = Path(db_path) if db_path is not None else DB_PATH
+            self._pg_pool: Optional[queue.LifoQueue] = queue.LifoQueue(maxsize=6)
         else:
             self.backend = "sqlite"
             self.database_url = ""
             self.db_path = Path(db_path) if db_path is not None else DB_PATH
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._pg_pool = None
         self.init_schema()
+
+    def _acquire_pg_conn(self) -> _PgConnection:
+        while self._pg_pool is not None:
+            try:
+                conn = self._pg_pool.get_nowait()
+            except queue.Empty:
+                break
+            if getattr(conn._raw, "closed", False):
+                continue
+            try:
+                # Lightweight liveness check only if connection supports .broken
+                if getattr(conn._raw, "broken", False):
+                    conn.close()
+                    continue
+                return conn
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        raw_conn = psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=15)
+        return _PgConnection(raw_conn)
+
+    def _release_pg_conn(self, conn: _PgConnection, keep: bool = True) -> None:
+        if keep and self._pg_pool is not None and not getattr(conn._raw, "closed", False) and not getattr(conn._raw, "broken", False):
+            try:
+                self._pg_pool.put_nowait(conn)
+                return
+            except queue.Full:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     @contextmanager
     def _session(self) -> Iterator[object]:
         if self.backend == "postgres":
-            raw_conn = psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=15)
-            conn = _PgConnection(raw_conn)
+            conn = self._acquire_pg_conn()
+            keep = True
             try:
                 with conn:
                     yield conn
+            except Exception:
+                keep = False
+                raise
             finally:
-                conn.close()
+                self._release_pg_conn(conn, keep=keep)
             return
 
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -404,11 +451,10 @@ class Database:
             if "daily_scan_limit" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN daily_scan_limit INTEGER NOT NULL DEFAULT 0")
 
-            for key, val in DEFAULT_SETTINGS.items():
-                conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
-                    (key, json.dumps(val)),
-                )
+            conn.executemany(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+                [(key, json.dumps(val)) for key, val in DEFAULT_SETTINGS.items()],
+            )
 
     def get_settings(self, include_secrets: bool = False) -> Dict[str, object]:
         """Return persisted settings merged with defaults (hiding passcode hash by default)."""

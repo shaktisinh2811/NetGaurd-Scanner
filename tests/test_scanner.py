@@ -1110,15 +1110,16 @@ class TestAppIntegration(unittest.TestCase):
             def __init__(self):
                 self._sq = sqlite3.connect(str(backing_path), timeout=30.0)
                 self._sq.row_factory = sqlite3.Row
+                self.closed = False
 
-            def __enter__(self):
-                self._sq.__enter__()
-                return self
+            def commit(self):
+                self._sq.commit()
 
-            def __exit__(self, exc_type, exc_val, exc_tb):
-                return self._sq.__exit__(exc_type, exc_val, exc_tb)
+            def rollback(self):
+                self._sq.rollback()
 
             def close(self):
+                self.closed = True
                 self._sq.close()
 
             def cursor(self):
@@ -1155,44 +1156,52 @@ class TestAppIntegration(unittest.TestCase):
                 assert "AUTOINCREMENT" not in sql_txt.upper(), f"Untranslated AUTOINCREMENT in PG SQL: {sql_txt}"
                 assert "PRAGMA" not in sql_txt.upper(), f"PRAGMA leaked to PG SQL: {sql_txt}"
 
+        opened_conns = []
+
         def _fake_connect(url, row_factory=None, connect_timeout=15):
             self.assertTrue(url.startswith("postgresql://"))
-            return _FakePgRawConn()
+            c = _FakePgRawConn()
+            opened_conns.append(c)
+            return c
 
         import storage.database as db_mod
 
         class _FakePsycopg:
             connect = staticmethod(_fake_connect)
 
-        with patch.object(db_mod, "psycopg", _FakePsycopg):
-            pg_url = "postgres://netguard:secret@db.example.com:5432/netguard"
-            render_app = create_app(start_scheduler=False, seed_default_admin=True, database_url=pg_url)
-            local_app = create_app(start_scheduler=False, seed_default_admin=True, database_url=pg_url)
-            self.assertEqual(render_app.config["NETGUARD_DB_BACKEND"], "postgres")
-            self.assertEqual(local_app.config["NETGUARD_DB_BACKEND"], "postgres")
+        try:
+            with patch.object(db_mod, "psycopg", _FakePsycopg):
+                pg_url = "postgres://netguard:secret@db.example.com:5432/netguard"
+                render_app = create_app(start_scheduler=False, seed_default_admin=True, database_url=pg_url)
+                local_app = create_app(start_scheduler=False, seed_default_admin=True, database_url=pg_url)
+                self.assertEqual(render_app.config["NETGUARD_DB_BACKEND"], "postgres")
+                self.assertEqual(local_app.config["NETGUARD_DB_BACKEND"], "postgres")
 
-            rc = render_app.test_client()
-            lc = local_app.test_client()
+                rc = render_app.test_client()
+                lc = local_app.test_client()
 
-            # Register user on Render app -> immediately visible in local Super Admin
-            self.assertEqual(
-                rc.post(
-                    "/api/auth/register",
-                    json={"first_name": "Cloud", "last_name": "User", "email": "cloud@example.com", "password": "CloudUser1!"},
-                ).status_code,
-                201,
-            )
-            self.assertEqual(
-                lc.post("/api/admin/login", json={"username": "shaktisinh@28", "password": "Shaktisinh@./2802#"}).status_code,
-                200,
-            )
-            ov = lc.get("/api/admin/overview").get_json()
-            self.assertIn("cloud@example.com", [u["email"] for u in ov["users"]])
+                # Register user on Render app -> immediately visible in local Super Admin
+                self.assertEqual(
+                    rc.post(
+                        "/api/auth/register",
+                        json={"first_name": "Cloud", "last_name": "User", "email": "cloud@example.com", "password": "CloudUser1!"},
+                    ).status_code,
+                    201,
+                )
+                self.assertEqual(
+                    lc.post("/api/admin/login", json={"username": "shaktisinh@28", "password": "Shaktisinh@./2802#"}).status_code,
+                    200,
+                )
+                ov = lc.get("/api/admin/overview").get_json()
+                self.assertIn("cloud@example.com", [u["email"] for u in ov["users"]])
 
-            # Local Super Admin creates Guest PIN -> Render visitor logs in with it immediately
-            pin = lc.post("/api/admin/guest-codes", json={"label": "PG Guest", "minutes_valid": 30, "max_uses": 3}).get_json()["pin"]
-            self.assertEqual(rc.post("/api/auth/guest-login", json={"pin": pin}).status_code, 200)
-            self.assertEqual(rc.get("/api/dashboard").status_code, 200)
+                # Local Super Admin creates Guest PIN -> Render visitor logs in with it immediately
+                pin = lc.post("/api/admin/guest-codes", json={"label": "PG Guest", "minutes_valid": 30, "max_uses": 3}).get_json()["pin"]
+                self.assertEqual(rc.post("/api/auth/guest-login", json={"pin": pin}).status_code, 200)
+                self.assertEqual(rc.get("/api/dashboard").status_code, 200)
+        finally:
+            for c in opened_conns:
+                c.close()
 
         self.assertTrue(any("SERIAL PRIMARY KEY" in s for s in executed_pg_sql))
         self.assertTrue(any("RETURNING id" in s for s in executed_pg_sql))
