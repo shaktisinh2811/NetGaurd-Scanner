@@ -996,6 +996,55 @@ class TestAppIntegration(unittest.TestCase):
         self.assertTrue(claim.get_json()["authenticated"])
         self.assertEqual(visitor_client.get("/api/dashboard").status_code, 200)
 
+    def test_default_owner_super_admin_bootstrap(self):
+        """Fresh production/Render DB immediately has Super Admin ready so /admin shows login instead of setup."""
+        import os
+
+        seeded_db = Path(self.tmp_dir.name) / "seeded_admin.db"
+        seeded_app = create_app(db_path=seeded_db, start_scheduler=False, seed_default_admin=True)
+        sc = seeded_app.test_client()
+
+        admin_st = sc.get("/api/admin/status").get_json()
+        auth_st = sc.get("/api/auth/status").get_json()
+        self.assertTrue(admin_st["has_admin"])
+        self.assertTrue(auth_st["has_admin"])
+        self.assertFalse(admin_st["is_super_admin"])
+
+        # Rejects wrong password and logs in immediately with configured owner credentials
+        self.assertEqual(
+            sc.post("/api/admin/login", json={"username": "shaktisinh@28", "password": "wrong"}).status_code,
+            401,
+        )
+        ok_login = sc.post(
+            "/api/admin/login",
+            json={"username": "shaktisinh@28", "password": "Shaktisinh@./2802#"},
+        )
+        self.assertEqual(ok_login.status_code, 200)
+        self.assertTrue(ok_login.get_json()["is_super_admin"])
+
+        # Explicit NETGUARD_ADMIN_* env vars still take priority on fresh DB
+        env_db = Path(self.tmp_dir.name) / "env_admin.db"
+        old_u = os.environ.get("NETGUARD_ADMIN_USER")
+        old_p = os.environ.get("NETGUARD_ADMIN_PASS")
+        os.environ["NETGUARD_ADMIN_USER"] = "env_owner"
+        os.environ["NETGUARD_ADMIN_PASS"] = "EnvOwnerPass1!"
+        try:
+            env_app = create_app(db_path=env_db, start_scheduler=False, seed_default_admin=True)
+            ec = env_app.test_client()
+            self.assertEqual(
+                ec.post("/api/admin/login", json={"username": "env_owner", "password": "EnvOwnerPass1!"}).status_code,
+                200,
+            )
+        finally:
+            if old_u is None:
+                os.environ.pop("NETGUARD_ADMIN_USER", None)
+            else:
+                os.environ["NETGUARD_ADMIN_USER"] = old_u
+            if old_p is None:
+                os.environ.pop("NETGUARD_ADMIN_PASS", None)
+            else:
+                os.environ["NETGUARD_ADMIN_PASS"] = old_p
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,7 +68,18 @@ def _load_or_create_secret(secret_dir: Path | None = None) -> bytes:
         return secret_file.read_bytes() or secret
 
 
-def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
+DEFAULT_OWNER_ADMIN_USER = "shaktisinh@28"
+DEFAULT_OWNER_ADMIN_HASH = (
+    "0c065e30662a29875c8232eb5733fec4:"
+    "b91d36386e37734e0a41bbf43e12a6be76b2cf4f04c61bb68a097f73c351b3f3"
+)
+
+
+def create_app(
+    db_path=None,
+    start_scheduler: bool = True,
+    seed_default_admin: bool | None = None,
+) -> Flask:
     """Application factory for the Network Port Scanner web app."""
     app = Flask(__name__)
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
@@ -79,6 +90,7 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     app.permanent_session_lifetime = timedelta(days=14)
     logger = _configure_logging()
     db = Database(db_path) if db_path else Database()
+    should_seed_default = (db_path is None) if seed_default_admin is None else bool(seed_default_admin)
     env_admin_user = os.environ.get("NETGUARD_ADMIN_USER", "").strip()
     env_admin_pass = os.environ.get("NETGUARD_ADMIN_PASS", "")
     if env_admin_user and env_admin_pass and not db.has_super_admin():
@@ -86,6 +98,8 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             db.setup_super_admin(env_admin_user, env_admin_pass, allow_overwrite=False)
         except (ValueError, PermissionError) as exc:
             logger.warning("Skipped NETGUARD_ADMIN_* env setup: %s", exc)
+    elif should_seed_default and not db.has_super_admin():
+        db.seed_super_admin_hash(DEFAULT_OWNER_ADMIN_USER, DEFAULT_OWNER_ADMIN_HASH)
     scan_manager = ScanManager()
     scheduler = ScanScheduler(db, scan_manager, logger)
     if start_scheduler:

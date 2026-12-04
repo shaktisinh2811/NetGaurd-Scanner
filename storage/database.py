@@ -723,6 +723,21 @@ class Database:
         s = self.get_settings(include_secrets=True)
         return bool(s.get("super_admin_username")) and bool(s.get("super_admin_hash"))
 
+    def _store_super_admin(self, username: str, pw_hash: str) -> str:
+        with self._session() as conn:
+            for k, v in (
+                ("super_admin_username", username),
+                ("super_admin_hash", pw_hash),
+                ("admin_failed_attempts", 0),
+                ("admin_locked_until", 0),
+            ):
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, json.dumps(v)),
+                )
+        return username
+
     def setup_super_admin(self, username: str, password: str, allow_overwrite: bool = False) -> str:
         """Configure or update the owner-only Super Admin credentials."""
         clean_user = (username or "").strip()
@@ -733,21 +748,15 @@ class Database:
             raise ValueError("Super Admin password must be at least 6 characters.")
         if self.has_super_admin() and not allow_overwrite:
             raise PermissionError("Super Admin is already configured.")
+        return self._store_super_admin(clean_user, self._hash_passcode(raw_pw))
 
-        pw_hash = self._hash_passcode(raw_pw)
-        with self._session() as conn:
-            for k, v in (
-                ("super_admin_username", clean_user),
-                ("super_admin_hash", pw_hash),
-                ("admin_failed_attempts", 0),
-                ("admin_locked_until", 0),
-            ):
-                conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (k, json.dumps(v)),
-                )
-        return clean_user
+    def seed_super_admin_hash(self, username: str, password_hash: str) -> Optional[str]:
+        """Seed pre-hashed Super Admin credentials when none are configured yet."""
+        clean_user = (username or "").strip()
+        clean_hash = (password_hash or "").strip()
+        if not clean_user or ":" not in clean_hash or self.has_super_admin():
+            return None
+        return self._store_super_admin(clean_user, clean_hash)
 
     def _set_setting_pair(self, key: str, value: object) -> None:
         with self._session() as conn:
