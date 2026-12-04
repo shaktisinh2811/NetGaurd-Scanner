@@ -97,6 +97,20 @@ class ScanScheduler:
                 )
             return db_id
 
+        job = ScanJob(
+            target_info=target_info,
+            ports=ports,
+            port_spec=str(sched["port_spec"]),
+            protocol=str(sched.get("protocol", "TCP")),
+            speed=speed_key,
+            timeout=resolved_timeout,
+            max_workers=resolved_workers,
+            note=f"Scheduled Monitor #{sched['id']}",
+            on_complete=on_done,
+        )
+        self.scan_manager.register(job)
+        return job
+
     def _send_webhook(self, webhook_url: str, message: str) -> None:
         """Send JSON alert notification to configured Slack/Discord/generic webhook."""
         payload = json.dumps({"text": f"[NetGuard Alert] {message}", "content": f"[NetGuard Alert] {message}"}).encode("utf-8")
@@ -112,17 +126,3 @@ class ScanScheduler:
             self.db.add_log("INFO", "WEBHOOK_SENT", f"Alert delivered to webhook ({webhook_url[:48]})")
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             self.db.add_log("WARN", "WEBHOOK_FAILED", f"Webhook delivery failed: {exc}")
-
-        job = ScanJob(
-            target_info=target_info,
-            ports=ports,
-            port_spec=str(sched["port_spec"]),
-            protocol=str(sched.get("protocol", "TCP")),
-            speed=speed_key,
-            timeout=resolved_timeout,
-            max_workers=resolved_workers,
-            note=f"Scheduled Monitor #{sched['id']}",
-            on_complete=on_done,
-        )
-        self.scan_manager.register(job)
-        return job
