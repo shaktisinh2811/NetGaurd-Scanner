@@ -1413,4 +1413,33 @@ application = create_app()
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))
     host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
+    if os.environ.get("NETGUARD_OPEN_BROWSER", "").strip() == "1":
+        import sys
+        import threading
+        import time as _time
+        import webbrowser
+
+        target_host = "127.0.0.1" if host in ("0.0.0.0", "127.0.0.1") else host
+        open_path = os.environ.get("NETGUARD_OPEN_PATH", "/").strip() or "/"
+        if not open_path.startswith("/"):
+            open_path = "/" + open_path
+        target_url = f"http://{target_host}:{port}{open_path}"
+
+        try:
+            with socket.create_connection((target_host, port), timeout=0.5):
+                webbrowser.open(target_url)
+                sys.exit(0)
+        except OSError:
+            pass
+
+        def _open_when_ready() -> None:
+            for _ in range(240):
+                try:
+                    with socket.create_connection((target_host, port), timeout=0.5):
+                        webbrowser.open(target_url)
+                        return
+                except OSError:
+                    _time.sleep(0.25)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
     application.run(host=host, port=port, debug=False)

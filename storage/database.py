@@ -153,6 +153,11 @@ class _PgConnection:
         return _EmptyCursor()
 
     def executescript(self, script: str) -> None:
+        if hasattr(self._raw, "pgconn"):
+            pg_sql, _ = translate_sql_to_postgres(script or "", allow_returning=False)
+            if pg_sql.strip():
+                self._raw.execute(pg_sql)
+            return
         for stmt in (script or "").split(";"):
             clean = stmt.strip()
             if clean:
@@ -397,11 +402,31 @@ class Database:
                 );
                 """
             )
-            # Safe schema migrations for existing SQLite databases
-            existing_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(scans)").fetchall()
-            }
+            # Safe schema migrations (single batched catalog check on Postgres)
+            if self.backend == "postgres":
+                cols_by_table: Dict[str, set] = {"scans": set(), "schedules": set(), "activity_logs": set(), "users": set()}
+                for r in conn.execute(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name IN ('scans', 'schedules', 'activity_logs', 'users')"
+                ).fetchall():
+                    cols_by_table.setdefault(str(r["table_name"]), set()).add(str(r["column_name"]))
+                existing_cols = cols_by_table["scans"]
+                sched_cols = cols_by_table["schedules"]
+                log_cols = cols_by_table["activity_logs"]
+                user_cols = cols_by_table["users"]
+            else:
+                existing_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(scans)").fetchall()
+                }
+                sched_cols = {row["name"] for row in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+                log_cols = {row["name"] for row in conn.execute("PRAGMA table_info(activity_logs)").fetchall()}
+                user_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(users)").fetchall()
+                }
+
             if "protocol" not in existing_cols:
                 conn.execute("ALTER TABLE scans ADD COLUMN protocol TEXT NOT NULL DEFAULT 'TCP'")
             if "note" not in existing_cols:
@@ -410,18 +435,11 @@ class Database:
                 conn.execute("ALTER TABLE scans ADD COLUMN user_id INTEGER DEFAULT NULL")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_scans_user_id ON scans(user_id)")
 
-            sched_cols = {row["name"] for row in conn.execute("PRAGMA table_info(schedules)").fetchall()}
             if "user_id" not in sched_cols:
                 conn.execute("ALTER TABLE schedules ADD COLUMN user_id INTEGER DEFAULT NULL")
 
-            log_cols = {row["name"] for row in conn.execute("PRAGMA table_info(activity_logs)").fetchall()}
             if "user_id" not in log_cols:
                 conn.execute("ALTER TABLE activity_logs ADD COLUMN user_id INTEGER DEFAULT NULL")
-
-            user_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(users)").fetchall()
-            }
             if "last_login_at" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT")
             if "login_count" not in user_cols:

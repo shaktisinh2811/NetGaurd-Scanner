@@ -1145,8 +1145,25 @@ class TestAppIntegration(unittest.TestCase):
                 if "pg_advisory_xact_lock" in sql:
                     return _FakePgCursor(self._sq.execute("SELECT 1"))
                 if "information_schema.columns" in sql:
-                    tbl = params[0]
-                    return _FakePgCursor(self._sq.execute(f"PRAGMA table_info({tbl})"))
+                    if params:
+                        tbl = params[0]
+                        rows = [{"table_name": tbl, "column_name": r["name"], "name": r["name"]} for r in self._sq.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                    else:
+                        rows = []
+                        for tbl in ("scans", "schedules", "activity_logs", "users"):
+                            for r in self._sq.execute(f"PRAGMA table_info({tbl})").fetchall():
+                                rows.append({"table_name": tbl, "column_name": r["name"], "name": r["name"]})
+
+                    class _ColCur:
+                        rowcount = len(rows)
+
+                        def fetchone(self_c):
+                            return rows[0] if rows else None
+
+                        def fetchall(self_c):
+                            return rows
+
+                    return _ColCur()
                 sq_sql = sql.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT").replace("%s", "?")
                 return _FakePgCursor(self._sq.execute(sq_sql, params))
 
