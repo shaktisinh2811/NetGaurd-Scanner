@@ -8,9 +8,11 @@ import urllib.error
 import urllib.request
 from datetime import timedelta
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Dict
 
 from flask import Flask, Response, jsonify, render_template, request, session
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import (
     DATA_DIR,
@@ -49,23 +51,31 @@ def _configure_logging() -> logging.Logger:
     return logger
 
 
-def _load_or_create_secret() -> bytes:
+def _load_or_create_secret(secret_dir: Path | None = None) -> bytes:
     env_secret = os.environ.get("FLASK_SECRET_KEY", "").strip()
     if env_secret:
         return env_secret.encode("utf-8")
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    secret_file = DATA_DIR / ".flask_secret"
-    if secret_file.exists():
-        return secret_file.read_bytes()
+    target_dir = Path(secret_dir) if secret_dir else DATA_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    secret_file = target_dir / ".flask_secret"
     secret = os.urandom(32)
-    secret_file.write_bytes(secret)
-    return secret
+    try:
+        fd = os.open(str(secret_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(secret)
+        return secret
+    except FileExistsError:
+        return secret_file.read_bytes() or secret
 
 
 def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     """Application factory for the Network Port Scanner web app."""
     app = Flask(__name__)
-    app.secret_key = os.urandom(32) if db_path else _load_or_create_secret()
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    secret_dir = Path(db_path).parent if db_path else DATA_DIR
+    app.secret_key = _load_or_create_secret(secret_dir)
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.permanent_session_lifetime = timedelta(days=14)
     logger = _configure_logging()
     db = Database(db_path) if db_path else Database()

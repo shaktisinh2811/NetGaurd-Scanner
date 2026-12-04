@@ -862,6 +862,76 @@ class TestAppIntegration(unittest.TestCase):
         self.client.post("/api/auth/logout")
         self.assertEqual(self.client.post("/api/auth/login", json={"email": "adv@example.com", "password": "AdvUserPass1!"}).status_code, 403)
 
+    def test_render_multiworker_db_sync_and_guest_pin_url_flow(self):
+        """Simulate two Render/Gunicorn app instances sharing one WAL SQLite DB + HTTPS proxy + Guest PIN URL flow."""
+        app1 = create_app(db_path=self.db_path, start_scheduler=False)
+        app2 = create_app(db_path=self.db_path, start_scheduler=False)
+        # Ensure both worker instances share the exact same secret key (atomic .flask_secret)
+        self.assertEqual(app1.secret_key, app2.secret_key)
+
+        c1 = app1.test_client()
+        c2 = app2.test_client()
+        proxy_headers = {"X-Forwarded-For": "203.0.113.77", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "netguard.onrender.com"}
+
+        # Worker 2 sets up Super Admin & generates a Guest PIN + enables Passcode Lock
+        self.assertEqual(
+            c2.post("/api/admin/setup", json={"username": "adm_render", "password": "RenderAdm1!"}).status_code,
+            201,
+        )
+        self.assertEqual(
+            c2.post("/api/admin/login", json={"username": "adm_render", "password": "RenderAdm1!"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            c2.put("/api/settings", json={"auth_enabled": True, "passcode": "Pass1234"}).status_code,
+            200,
+        )
+        guest_res = c2.post(
+            "/api/admin/guest-codes",
+            json={"label": "Render URL Guest", "minutes_valid": 30, "max_uses": 3},
+        )
+        self.assertEqual(guest_res.status_code, 201)
+        guest_pin = guest_res.get_json()["pin"]
+
+        # Worker 1 receives a public visitor registration behind Render HTTPS proxy
+        reg = c1.post(
+            "/api/auth/register",
+            headers=proxy_headers,
+            json={
+                "first_name": "Render",
+                "last_name": "Visitor",
+                "email": "render_user@example.com",
+                "password": "VisitorPass1!",
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        c1.post("/api/auth/logout", headers=proxy_headers)
+
+        # Worker 1 logs in a Guest PIN user (simulating /?pin=NG-XXXXXX auto-login)
+        c1_guest = app1.test_client()
+        g_login = c1_guest.post(
+            "/api/auth/guest-login",
+            headers=proxy_headers,
+            json={"guest_name": "URL Guest", "pin": guest_pin},
+        )
+        self.assertEqual(g_login.status_code, 200)
+        g_status = c1_guest.get("/api/auth/status", headers=proxy_headers).get_json()
+        self.assertTrue(g_status["authenticated"])
+        self.assertTrue(g_status["has_users"])
+        self.assertIsNotNone(g_status["guest"])
+        self.assertEqual(c1_guest.get("/api/dashboard", headers=proxy_headers).status_code, 200)
+
+        # Worker 2 Super Admin immediately sees the Worker 1 registered user, proxy IP, and GUEST_LOGIN event
+        ov = c2.get("/api/admin/overview").get_json()
+        self.assertGreaterEqual(ov["summary"]["total_users"], 1)
+        user_emails = [u["email"] for u in ov["users"]]
+        self.assertIn("render_user@example.com", user_emails)
+        visit_events = [v["event"] for v in ov["visits"]]
+        self.assertIn("USER_REGISTERED", visit_events)
+        self.assertIn("GUEST_LOGIN", visit_events)
+        visit_ips = [v["visitor_ip"] for v in ov["visits"]]
+        self.assertIn("203.0.113.77", visit_ips)
+
 
 if __name__ == "__main__":
     unittest.main()

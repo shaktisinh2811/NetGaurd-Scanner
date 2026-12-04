@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='17') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='18') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
@@ -136,6 +136,9 @@
         <button type="submit" class="btn btn-primary btn-start">Create Account →</button>
         <button type="button" id="show-login-btn" class="btn btn-ghost auth-switch-btn">
           Already have an account? Sign In
+        </button>
+        <button type="button" id="show-guest-from-reg-btn" class="btn btn-sm btn-ghost auth-switch-btn">
+          Have a Guest Access PIN? Temporary Login →
         </button>
       </form>
 
@@ -1460,6 +1463,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='17') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='18') }}"></script>
 </body>
 </html>

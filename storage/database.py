@@ -50,9 +50,10 @@ class Database:
 
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 10000")
         try:
             with conn:
                 yield conn
@@ -62,6 +63,8 @@ class Database:
     def init_schema(self) -> None:
         """Create tables if missing and seed default settings."""
         with self._session() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS scans (

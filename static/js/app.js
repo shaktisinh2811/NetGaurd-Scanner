@@ -351,8 +351,8 @@ function showAdminAuthScreen() {
 function showLockScreen() {
   document.getElementById("main-app-shell").classList.add("hidden");
   document.getElementById("welcome-screen").classList.add("hidden");
-  if (state.hasUsers && !state.currentUser) {
-    showAuthScreen("login");
+  if ((state.hasUsers || !state.currentUser) && !state.currentGuest && !state.isSuperAdmin) {
+    showAuthScreen(state.hasUsers ? "login" : "register");
   } else {
     document.getElementById("lock-screen").classList.remove("hidden");
   }
@@ -2036,6 +2036,8 @@ function initEvents() {
     const auth = await checkAuthStatus();
     if (auth.is_super_admin) {
       openWorkspace("admin");
+    } else if (auth.guest) {
+      openWorkspace();
     } else if (!auth.has_users) {
       showAuthScreen("register");
     } else if (!auth.user) {
@@ -2073,6 +2075,7 @@ function initEvents() {
   document.getElementById("show-register-btn").addEventListener("click", () => showAuthScreen("register"));
   document.getElementById("show-login-btn").addEventListener("click", () => showAuthScreen("login"));
   document.getElementById("show-guest-pin-btn").addEventListener("click", () => showAuthScreen("guest"));
+  document.getElementById("show-guest-from-reg-btn")?.addEventListener("click", () => showAuthScreen("guest"));
   document.getElementById("guest-back-btn").addEventListener("click", () => showAuthScreen("login"));
   document.getElementById("show-forgot-btn").addEventListener("click", () => {
     showAuthScreen("forgot", document.getElementById("login-email").value.trim());
@@ -2357,8 +2360,22 @@ function initEvents() {
       document.getElementById("admin-guest-minutes").value = 60;
       document.getElementById("admin-guest-uses").value = 5;
       const pinBanner = document.getElementById("admin-new-pin-banner");
-      pinBanner.innerHTML = `New Guest PIN created: <strong class="mono">${escapeHtml(res.pin)}</strong> (share with visitor; valid ${res.code?.max_uses || 5} uses)`;
+      const guestUrl = `${window.location.origin}/?pin=${encodeURIComponent(res.pin)}`;
+      pinBanner.innerHTML = `
+        <div>New Guest PIN: <strong class="mono">${escapeHtml(res.pin)}</strong> (valid ${res.code?.max_uses || 5} uses)</div>
+        <div style="margin-top:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <span class="mono" style="font-size:0.78rem; word-break:break-all;">${escapeHtml(guestUrl)}</span>
+          <button type="button" id="copy-guest-url-btn" class="btn btn-sm btn-secondary">Copy Guest URL</button>
+        </div>`;
       pinBanner.classList.remove("hidden");
+      document.getElementById("copy-guest-url-btn")?.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(guestUrl);
+          showToast("Guest invite URL copied!", "success");
+        } catch (_) {
+          showToast("Copy failed — copy the link manually.", "info");
+        }
+      });
       loadAdminPanel();
     } catch (err) {
       showToast(err.message, "error");
@@ -2745,10 +2762,40 @@ function initEvents() {
 document.addEventListener("DOMContentLoaded", async () => {
   initEvents();
   const auth = await checkAuthStatus();
+  const params = new URLSearchParams(window.location.search);
+  const urlPin = (params.get("pin") || "").trim();
   const isAdminPortal =
     document.body?.dataset?.adminPortal === "1" ||
     window.location.pathname === "/admin" ||
-    new URLSearchParams(window.location.search).get("admin") === "1";
+    params.get("admin") === "1";
+
+  if (urlPin) {
+    window.history.replaceState(null, "", "/");
+    try {
+      const res = await api("/api/auth/guest-login", {
+        method: "POST",
+        body: JSON.stringify({ pin: urlPin }),
+      });
+      resetClientWorkspaceState();
+      state.currentUser = null;
+      state.isSuperAdmin = false;
+      state.currentGuest = res.guest || { label: "Guest" };
+      state.authenticated = true;
+      updateSidebarUser(null);
+      document.getElementById("welcome-screen").classList.add("hidden");
+      document.getElementById("auth-screen").classList.add("hidden");
+      document.getElementById("admin-auth-screen").classList.add("hidden");
+      document.getElementById("main-app-shell").classList.remove("hidden");
+      loadSettings();
+      loadDashboard();
+      showToast(`Signed in via Guest URL (${state.currentGuest.label}).`, "success");
+    } catch (err) {
+      document.getElementById("guest-pin").value = urlPin;
+      showAuthScreen("guest");
+      showToast(err.message, "error");
+    }
+    return;
+  }
 
   if (isAdminPortal) {
     if (auth.is_super_admin) {
