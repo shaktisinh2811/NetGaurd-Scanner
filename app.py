@@ -369,6 +369,16 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         db.add_log("INFO", "AUTH_UNLOCKED", "Session unlocked with passcode")
         return jsonify({"authenticated": True})
 
+    def _activate_guest_session(rec: Dict[str, object], label: str, details: str) -> Dict[str, object]:
+        session.pop("user_id", None)
+        session.pop("is_super_admin", None)
+        session.pop("admin_username", None)
+        session["guest_code_id"] = rec["id"]
+        session["guest_label"] = label
+        session["authenticated"] = True
+        _log_visit("GUEST_LOGIN", user_email=f"Guest: {label}", details=details)
+        return {"authenticated": True, "guest": {"label": label}}
+
     @app.route("/api/auth/guest-login", methods=["POST"])
     def api_auth_guest_login():
         settings = db.get_settings()
@@ -381,15 +391,64 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
         if rec is None:
             _log_visit("AUTH_FAILED", user_email=guest_name or "Guest", details="Invalid or expired guest PIN")
             return jsonify({"error": "Invalid, expired, or exhausted Guest PIN."}), 401
-        label = guest_name or rec["code_label"]
-        session.pop("user_id", None)
-        session.pop("is_super_admin", None)
-        session.pop("admin_username", None)
-        session["guest_code_id"] = rec["id"]
-        session["guest_label"] = label
-        session["authenticated"] = True
-        _log_visit("GUEST_LOGIN", user_email=f"Guest: {label}", details=f"Signed in with temporary PIN ({rec['code_label']})")
-        return jsonify({"authenticated": True, "guest": {"label": label}})
+        label = guest_name or str(rec["code_label"])
+        return jsonify(_activate_guest_session(rec, label, f"Signed in with temporary PIN ({rec['code_label']})"))
+
+    @app.route("/api/auth/guest-requests", methods=["POST"])
+    def api_auth_create_guest_request():
+        settings = db.get_settings()
+        if bool(settings.get("maintenance_mode", False)):
+            return jsonify({"error": str(settings.get("maintenance_message") or "NetGuard is under maintenance.")}), 503
+        data = request.get_json(silent=True) or {}
+        try:
+            req_row = db.create_guest_request(
+                guest_name=str(data.get("guest_name", "")),
+                guest_email=str(data.get("guest_email", "")),
+                reason=str(data.get("reason", "")),
+                visitor_ip=_visitor_ip(),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        actor_label = req_row["guest_email"] or req_row["guest_name"]
+        db.add_log("INFO", "GUEST_PIN_REQUESTED", f"Guest PIN requested by {actor_label}")
+        _log_visit(
+            "GUEST_PIN_REQUESTED",
+            user_email=str(actor_label),
+            details=req_row["reason"] or "Requested temporary Guest PIN access",
+        )
+        return jsonify({"request": req_row}), 201
+
+    @app.route("/api/auth/guest-requests/<token>", methods=["GET"])
+    def api_auth_guest_request_status(token: str):
+        rec = db.get_guest_request_by_token(token)
+        if rec is None:
+            return jsonify({"error": "Guest PIN request not found."}), 404
+        return jsonify({
+            "id": rec["id"],
+            "guest_name": rec["guest_name"],
+            "status": rec["status"],
+            "has_pin": bool(rec.get("approved_pin")),
+            "created_at": rec["created_at"],
+            "resolved_at": rec["resolved_at"],
+        })
+
+    @app.route("/api/auth/guest-requests/<token>/claim", methods=["POST"])
+    def api_auth_claim_guest_request(token: str):
+        settings = db.get_settings()
+        if bool(settings.get("maintenance_mode", False)):
+            return jsonify({"error": str(settings.get("maintenance_message") or "NetGuard is under maintenance.")}), 503
+        rec = db.get_guest_request_by_token(token)
+        if rec is None:
+            return jsonify({"error": "Guest PIN request not found."}), 404
+        if rec["status"] == "pending":
+            return jsonify({"error": "Guest PIN request is still awaiting Super Admin approval."}), 409
+        if rec["status"] == "rejected":
+            return jsonify({"error": "Guest PIN request was declined by the Super Admin."}), 403
+        verified = db.verify_guest_code(str(rec.get("approved_pin") or ""))
+        if verified is None:
+            return jsonify({"error": "Approved Guest PIN is expired, revoked, or exhausted."}), 401
+        label = str(rec["guest_name"] or verified["code_label"])
+        return jsonify(_activate_guest_session(verified, label, f"Signed in via approved Guest PIN request ({label})"))
 
     @app.route("/api/auth/heartbeat", methods=["POST"])
     def api_auth_heartbeat():
@@ -744,6 +803,38 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             return jsonify({"error": "Guest code not found."}), 404
         db.add_log("INFO", "ADMIN_GUEST_PIN_REVOKED", f"Revoked guest code #{code_id}")
         return jsonify({"deleted": True, "id": code_id})
+
+    @app.route("/api/admin/guest-requests", methods=["GET"])
+    def api_admin_guest_requests():
+        return jsonify({"guest_requests": db.list_guest_requests()})
+
+    @app.route("/api/admin/guest-requests/<int:req_id>/approve", methods=["POST"])
+    def api_admin_approve_guest_request(req_id: int):
+        data = request.get_json(silent=True) or {}
+        try:
+            approved = db.approve_guest_request(
+                request_id=req_id,
+                minutes_valid=int(data.get("minutes_valid", 60) or 60),
+                max_uses=int(data.get("max_uses", 5) or 5),
+            )
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": f"Invalid guest PIN parameters: {exc}"}), 400
+        if approved is None:
+            return jsonify({"error": "Guest PIN request not found."}), 404
+        gname = approved["request"]["guest_name"]
+        db.add_log("INFO", "GUEST_REQUEST_APPROVED", f"Approved Guest PIN request #{req_id} for {gname}")
+        _log_visit("GUEST_REQUEST_APPROVED", user_email=str(gname), details=f"Super Admin approved Guest PIN request #{req_id}")
+        return jsonify(approved), 200
+
+    @app.route("/api/admin/guest-requests/<int:req_id>/reject", methods=["POST"])
+    def api_admin_reject_guest_request(req_id: int):
+        rejected = db.reject_guest_request(req_id)
+        if rejected is None:
+            return jsonify({"error": "Guest PIN request not found."}), 404
+        gname = rejected["guest_name"]
+        db.add_log("INFO", "GUEST_REQUEST_REJECTED", f"Declined Guest PIN request #{req_id} for {gname}")
+        _log_visit("GUEST_REQUEST_REJECTED", user_email=str(gname), details=f"Super Admin declined Guest PIN request #{req_id}")
+        return jsonify({"request": rejected}), 200
 
     @app.route("/api/admin/export/<fmt>", methods=["GET"])
     def api_admin_export(fmt: str):

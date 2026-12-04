@@ -176,6 +176,20 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS guest_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_token TEXT NOT NULL UNIQUE,
+                    guest_name TEXT NOT NULL,
+                    guest_email TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    visitor_ip TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    guest_code_id INTEGER DEFAULT NULL,
+                    approved_pin TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS visit_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     event TEXT NOT NULL,
@@ -936,6 +950,7 @@ class Database:
 
         ip_rules = self.list_ip_rules()
         guest_codes = self.list_guest_codes()
+        guest_requests = self.list_guest_requests()
         settings = self.get_settings(include_secrets=False)
         online_users = sum(1 for u in users if u.get("is_online"))
 
@@ -944,6 +959,7 @@ class Database:
                 "total_users": len(users),
                 "online_users": online_users,
                 "pending_users": sum(1 for u in users if not u.get("is_approved")),
+                "pending_guest_requests": sum(1 for r in guest_requests if r.get("status") == "pending"),
                 "unique_visitors": unique_ips,
                 "total_visits": total_visits,
                 "total_logins": total_logins,
@@ -955,6 +971,7 @@ class Database:
             "user_scans": user_scans,
             "ip_rules": ip_rules,
             "guest_codes": guest_codes,
+            "guest_requests": guest_requests,
             "daily_stats": [day_map[d] for d in day_keys],
             "policy": {
                 "require_admin_approval": bool(settings.get("require_admin_approval", False)),
@@ -1276,6 +1293,128 @@ class Database:
                 (int(code_id),),
             ).fetchone()
             return bool(row and int(row["active"] or 0) == 1 and int(row["expires_at"] or 0) > now_ts)
+
+    def create_guest_request(
+        self,
+        guest_name: str,
+        guest_email: str = "",
+        reason: str = "",
+        visitor_ip: str = "",
+    ) -> Dict[str, object]:
+        clean_name = (guest_name or "").strip()[:60]
+        if not clean_name:
+            raise ValueError("Enter your name to request a Guest PIN.")
+        clean_email = (guest_email or "").strip().lower()[:120]
+        clean_reason = (reason or "").strip()[:200]
+        clean_ip = (visitor_ip or "unknown").strip()[:64]
+        token = secrets.token_urlsafe(18)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO guest_requests (
+                    request_token, guest_name, guest_email, reason, visitor_ip, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (token, clean_name, clean_email, clean_reason, clean_ip, now_iso),
+            )
+            rid = int(cur.lastrowid)
+        return {
+            "id": rid,
+            "request_token": token,
+            "guest_name": clean_name,
+            "guest_email": clean_email,
+            "reason": clean_reason,
+            "visitor_ip": clean_ip,
+            "status": "pending",
+            "created_at": now_iso,
+        }
+
+    def list_guest_requests(self) -> List[Dict[str, object]]:
+        with self._session() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, request_token, guest_name, guest_email, reason, visitor_ip,
+                       status, guest_code_id, approved_pin, created_at, resolved_at
+                FROM guest_requests
+                ORDER BY id DESC
+                LIMIT 50
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_guest_request_by_token(self, request_token: str) -> Optional[Dict[str, object]]:
+        clean_token = (request_token or "").strip()
+        if not clean_token:
+            return None
+        with self._session() as conn:
+            row = conn.execute(
+                """
+                SELECT id, request_token, guest_name, guest_email, reason, visitor_ip,
+                       status, guest_code_id, approved_pin, created_at, resolved_at
+                FROM guest_requests
+                WHERE request_token = ?
+                """,
+                (clean_token,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def approve_guest_request(
+        self,
+        request_id: int,
+        minutes_valid: int = 60,
+        max_uses: int = 5,
+    ) -> Optional[Dict[str, object]]:
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT id, guest_name FROM guest_requests WHERE id = ?",
+                (int(request_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            label = str(row["guest_name"])
+        created = self.create_guest_code(label=label, minutes_valid=minutes_valid, max_uses=max_uses)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._session() as conn:
+            conn.execute(
+                """
+                UPDATE guest_requests
+                SET status = 'approved', guest_code_id = ?, approved_pin = ?, resolved_at = ?
+                WHERE id = ?
+                """,
+                (int(created["code"]["id"]), str(created["pin"]), now_iso, int(request_id)),
+            )
+            updated = conn.execute(
+                """
+                SELECT id, request_token, guest_name, guest_email, reason, visitor_ip,
+                       status, guest_code_id, approved_pin, created_at, resolved_at
+                FROM guest_requests
+                WHERE id = ?
+                """,
+                (int(request_id),),
+            ).fetchone()
+        return {"request": dict(updated), "pin": created["pin"], "code": created["code"]}
+
+    def reject_guest_request(self, request_id: int) -> Optional[Dict[str, object]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._session() as conn:
+            cur = conn.execute(
+                "UPDATE guest_requests SET status = 'rejected', resolved_at = ? WHERE id = ?",
+                (now_iso, int(request_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                """
+                SELECT id, request_token, guest_name, guest_email, reason, visitor_ip,
+                       status, guest_code_id, approved_pin, created_at, resolved_at
+                FROM guest_requests
+                WHERE id = ?
+                """,
+                (int(request_id),),
+            ).fetchone()
+            return dict(row) if row else None
 
     def clear_visit_logs(self) -> int:
         """Delete all recorded visitor and access tracking logs."""

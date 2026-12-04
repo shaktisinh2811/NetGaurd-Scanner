@@ -932,6 +932,70 @@ class TestAppIntegration(unittest.TestCase):
         visit_ips = [v["visitor_ip"] for v in ov["visits"]]
         self.assertIn("203.0.113.77", visit_ips)
 
+    def test_guest_pin_request_approve_reject_and_auto_claim(self):
+        """Visitors can request a Guest PIN; Super Admin approves/rejects; approved user claims guest access."""
+        self.assertEqual(self.client.post("/api/admin/setup", json={"username": "adm_req", "password": "ReqAdmPass1!"}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/login", json={"username": "adm_req", "password": "ReqAdmPass1!"}).status_code, 200)
+        # Register one regular user so auth protection is active
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"first_name": "Owner", "last_name": "User", "email": "owner@example.com", "password": "OwnerPass1!"},
+            ).status_code,
+            201,
+        )
+
+        visitor_client = self.app.test_client()
+        # Before request: unauthenticated visitor cannot open dashboard
+        self.assertEqual(visitor_client.get("/api/dashboard").status_code, 401)
+
+        # Visitor submits Guest PIN request
+        req_resp = visitor_client.post(
+            "/api/auth/guest-requests",
+            headers={"X-Forwarded-For": "198.51.100.42"},
+            json={"guest_name": "Audit Guest", "guest_email": "audit@example.com", "reason": "Verify port audit"},
+        )
+        self.assertEqual(req_resp.status_code, 201)
+        req_data = req_resp.get_json()["request"]
+        token = req_data["request_token"]
+        req_id = req_data["id"]
+
+        # Cannot claim before Super Admin approves
+        self.assertEqual(visitor_client.post(f"/api/auth/guest-requests/{token}/claim").status_code, 409)
+        self.assertEqual(visitor_client.get(f"/api/auth/guest-requests/{token}").get_json()["status"], "pending")
+
+        # Super Admin sees pending request & GUEST_PIN_REQUESTED visit in overview
+        ov = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual(ov["summary"]["pending_guest_requests"], 1)
+        self.assertEqual(ov["guest_requests"][0]["guest_name"], "Audit Guest")
+        self.assertIn("GUEST_PIN_REQUESTED", [v["event"] for v in ov["visits"]])
+
+        # Create a 2nd request and decline it
+        rej_resp = visitor_client.post(
+            "/api/auth/guest-requests",
+            json={"guest_name": "Blocked Guest", "reason": "No reason"},
+        ).get_json()["request"]
+        self.assertEqual(self.client.post(f"/api/admin/guest-requests/{rej_resp['id']}/reject").status_code, 200)
+        self.assertEqual(visitor_client.post(f"/api/auth/guest-requests/{rej_resp['request_token']}/claim").status_code, 403)
+
+        # Super Admin approves the 1st request -> generates Guest PIN
+        app_resp = self.client.post(
+            f"/api/admin/guest-requests/{req_id}/approve",
+            json={"minutes_valid": 30, "max_uses": 3},
+        )
+        self.assertEqual(app_resp.status_code, 200)
+        approved_pin = app_resp.get_json()["pin"]
+        self.assertTrue(approved_pin.startswith("NG-"))
+
+        # Waiting visitor sees approved status and claims instant guest session
+        st = visitor_client.get(f"/api/auth/guest-requests/{token}").get_json()
+        self.assertEqual(st["status"], "approved")
+        self.assertTrue(st["has_pin"])
+        claim = visitor_client.post(f"/api/auth/guest-requests/{token}/claim")
+        self.assertEqual(claim.status_code, 200)
+        self.assertTrue(claim.get_json()["authenticated"])
+        self.assertEqual(visitor_client.get("/api/dashboard").status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,9 @@ const state = {
   heartbeatTimer: null,
   lastKnownUsersCount: null,
   lastKnownAlertId: 0,
+  guestReqPollTimer: null,
+  activeGuestRequestToken: null,
+  lastKnownPendingGuestReqCount: null,
 };
 
 const VIEW_META = {
@@ -1353,6 +1356,49 @@ function renderAdminTables() {
     }
   }
 
+  const grBody = document.getElementById("admin-guest-requests-tbody");
+  const grBadge = document.getElementById("admin-guest-req-badge");
+  const guestReqs = data.guest_requests || [];
+  const pendingReqs = guestReqs.filter((r) => r.status === "pending").length;
+  if (grBadge) {
+    grBadge.textContent = `${pendingReqs} Pending`;
+    grBadge.className = `badge ${pendingReqs > 0 ? "badge-amber" : "badge-muted"}`;
+  }
+  if (grBody) {
+    if (guestReqs.length === 0) {
+      grBody.innerHTML = '<tr><td colspan="5" class="empty-cell">No guest PIN requests yet.</td></tr>';
+    } else {
+      grBody.innerHTML = guestReqs
+        .map((r) => {
+          const stBadge = r.status === "approved"
+            ? '<span class="badge badge-open">Approved</span>'
+            : r.status === "rejected"
+              ? '<span class="badge badge-closed">Declined</span>'
+              : '<span class="badge badge-amber">Pending</span>';
+          const actions = r.status === "pending"
+            ? `<div class="btn-row">
+                 <button type="button" class="btn btn-sm btn-primary" data-admin-approve-req="${r.id}">Approve &amp; Grant</button>
+                 <button type="button" class="btn btn-sm btn-danger" data-admin-reject-req="${r.id}">Decline</button>
+               </div>`
+            : r.status === "approved" && r.approved_pin
+              ? `<span class="mono badge badge-cyan">${escapeHtml(r.approved_pin)}</span>`
+              : '<span class="muted">—</span>';
+          return `
+          <tr>
+            <td>
+              <div><strong>${escapeHtml(r.guest_name)}</strong></div>
+              <small class="mono muted">${escapeHtml(r.guest_email || "No email")}</small>
+            </td>
+            <td class="mono">${escapeHtml(r.visitor_ip || "—")}</td>
+            <td class="muted">${escapeHtml(r.reason || "—")}</td>
+            <td>${stBadge}</td>
+            <td>${actions}</td>
+          </tr>`;
+        })
+        .join("");
+    }
+  }
+
   const ipBody = document.getElementById("admin-ip-tbody");
   const ipRules = data.ip_rules || [];
   if (ipBody) {
@@ -1493,13 +1539,20 @@ async function loadAdminPanel() {
     document.getElementById("admin-kpi-logins").textContent = sum.total_logins ?? 0;
     document.getElementById("admin-kpi-scans").textContent = sum.total_scans ?? 0;
 
-    // Real-time Super Admin alerts on new registrations or security blocks/lockouts
+    // Real-time Super Admin alerts on new registrations, guest PIN requests, or security blocks/lockouts
     const curUsersCount = Number(sum.total_users ?? 0);
     if (state.lastKnownUsersCount !== null && curUsersCount > state.lastKnownUsersCount) {
       showToast("Admin Alert: New user account registered!", "info");
       playAlertChime();
     }
     state.lastKnownUsersCount = curUsersCount;
+
+    const curPendingReqs = Number(sum.pending_guest_requests ?? 0);
+    if (state.lastKnownPendingGuestReqCount !== null && curPendingReqs > state.lastKnownPendingGuestReqCount) {
+      showToast("Admin Alert: New Guest PIN request waiting for approval!", "info");
+      playAlertChime();
+    }
+    state.lastKnownPendingGuestReqCount = curPendingReqs;
 
     const latestSecAlert = (data.visits || []).find((v) =>
       ["USER_LOCKED", "ADMIN_LOCKED", "IP_BLOCKED"].includes(String(v.event))
@@ -2082,6 +2135,22 @@ function initEvents() {
   });
   document.getElementById("forgot-back-btn").addEventListener("click", () => showAuthScreen("login"));
 
+  const enterGuestWorkspace = (res, fallbackLabel = "Guest", toastMsg = null) => {
+    if (state.guestReqPollTimer) {
+      clearInterval(state.guestReqPollTimer);
+      state.guestReqPollTimer = null;
+    }
+    state.activeGuestRequestToken = null;
+    resetClientWorkspaceState();
+    state.currentUser = null;
+    state.isSuperAdmin = false;
+    state.currentGuest = res.guest || { label: fallbackLabel };
+    state.authenticated = true;
+    updateSidebarUser(null);
+    openWorkspace();
+    showToast(toastMsg || `Signed in as Temporary Guest (${state.currentGuest.label}).`, "success");
+  };
+
   document.getElementById("guest-pin-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const guest_name = document.getElementById("guest-name").value.trim();
@@ -2092,14 +2161,77 @@ function initEvents() {
         body: JSON.stringify({ guest_name, pin }),
       });
       document.getElementById("guest-pin-form").reset();
-      resetClientWorkspaceState();
-      state.currentUser = null;
-      state.isSuperAdmin = false;
-      state.currentGuest = res.guest || { label: guest_name || "Guest" };
-      state.authenticated = true;
-      updateSidebarUser(null);
-      openWorkspace();
-      showToast(`Signed in as Temporary Guest (${state.currentGuest.label}).`, "success");
+      enterGuestWorkspace(res, guest_name || "Guest");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("toggle-guest-request-btn")?.addEventListener("click", () => {
+    document.getElementById("guest-request-panel")?.classList.toggle("hidden");
+  });
+
+  const claimGuestRequest = async (token) => {
+    const res = await api(`/api/auth/guest-requests/${encodeURIComponent(token)}/claim`, {
+      method: "POST",
+    });
+    document.getElementById("guest-pin-form").reset();
+    document.getElementById("guest-request-panel")?.classList.add("hidden");
+    document.getElementById("guest-request-status-box")?.classList.add("hidden");
+    enterGuestWorkspace(res, res.guest?.label || "Guest", `Guest access approved by Super Admin (${res.guest?.label || "Guest"})!`);
+  };
+
+  document.getElementById("guest-req-activate-btn")?.addEventListener("click", async () => {
+    if (!state.activeGuestRequestToken) return;
+    try {
+      await claimGuestRequest(state.activeGuestRequestToken);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("submit-guest-request-btn")?.addEventListener("click", async () => {
+    const guest_name = document.getElementById("guest-req-name").value.trim() || document.getElementById("guest-name").value.trim();
+    const guest_email = document.getElementById("guest-req-email").value.trim();
+    const reason = document.getElementById("guest-req-reason").value.trim();
+    if (!guest_name) {
+      showToast("Enter your name first to request a Guest PIN.", "error");
+      return;
+    }
+    const statusBox = document.getElementById("guest-request-status-box");
+    const statusText = document.getElementById("guest-req-status-text");
+    const activateBtn = document.getElementById("guest-req-activate-btn");
+    try {
+      const created = await api("/api/auth/guest-requests", {
+        method: "POST",
+        body: JSON.stringify({ guest_name, guest_email, reason }),
+      });
+      const token = created.request?.request_token;
+      state.activeGuestRequestToken = token;
+      if (statusBox) statusBox.classList.remove("hidden");
+      if (activateBtn) activateBtn.classList.add("hidden");
+      if (statusText) statusText.textContent = `Request #${created.request?.id} sent! Waiting for Super Admin approval...`;
+      showToast("Guest PIN request sent to Super Admin.", "success");
+
+      if (state.guestReqPollTimer) clearInterval(state.guestReqPollTimer);
+      state.guestReqPollTimer = setInterval(async () => {
+        if (!state.activeGuestRequestToken) return;
+        try {
+          const st = await api(`/api/auth/guest-requests/${encodeURIComponent(state.activeGuestRequestToken)}`);
+          if (st.status === "approved") {
+            clearInterval(state.guestReqPollTimer);
+            state.guestReqPollTimer = null;
+            if (statusText) statusText.textContent = "Approved by Super Admin! Signing you in...";
+            if (activateBtn) activateBtn.classList.remove("hidden");
+            await claimGuestRequest(state.activeGuestRequestToken);
+          } else if (st.status === "rejected") {
+            clearInterval(state.guestReqPollTimer);
+            state.guestReqPollTimer = null;
+            if (statusText) statusText.textContent = "Guest PIN request was declined by Super Admin.";
+            showToast("Guest PIN request declined by Super Admin.", "error");
+          }
+        } catch (_) {}
+      }, 3500);
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -2345,6 +2477,27 @@ function initEvents() {
     }
   });
 
+  const showAdminPinBanner = (pin, maxUses = 5, prefix = "New Guest PIN") => {
+    const pinBanner = document.getElementById("admin-new-pin-banner");
+    if (!pinBanner) return;
+    const guestUrl = `${window.location.origin}/?pin=${encodeURIComponent(pin)}`;
+    pinBanner.innerHTML = `
+      <div>${escapeHtml(prefix)}: <strong class="mono">${escapeHtml(pin)}</strong> (valid ${maxUses} uses)</div>
+      <div style="margin-top:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <span class="mono" style="font-size:0.78rem; word-break:break-all;">${escapeHtml(guestUrl)}</span>
+        <button type="button" id="copy-guest-url-btn" class="btn btn-sm btn-secondary">Copy Guest URL</button>
+      </div>`;
+    pinBanner.classList.remove("hidden");
+    document.getElementById("copy-guest-url-btn")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(guestUrl);
+        showToast("Guest invite URL copied!", "success");
+      } catch (_) {
+        showToast("Copy failed — copy the link manually.", "info");
+      }
+    });
+  };
+
   document.getElementById("admin-guest-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -2359,23 +2512,39 @@ function initEvents() {
       document.getElementById("admin-guest-form").reset();
       document.getElementById("admin-guest-minutes").value = 60;
       document.getElementById("admin-guest-uses").value = 5;
-      const pinBanner = document.getElementById("admin-new-pin-banner");
-      const guestUrl = `${window.location.origin}/?pin=${encodeURIComponent(res.pin)}`;
-      pinBanner.innerHTML = `
-        <div>New Guest PIN: <strong class="mono">${escapeHtml(res.pin)}</strong> (valid ${res.code?.max_uses || 5} uses)</div>
-        <div style="margin-top:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <span class="mono" style="font-size:0.78rem; word-break:break-all;">${escapeHtml(guestUrl)}</span>
-          <button type="button" id="copy-guest-url-btn" class="btn btn-sm btn-secondary">Copy Guest URL</button>
-        </div>`;
-      pinBanner.classList.remove("hidden");
-      document.getElementById("copy-guest-url-btn")?.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(guestUrl);
-          showToast("Guest invite URL copied!", "success");
-        } catch (_) {
-          showToast("Copy failed — copy the link manually.", "info");
-        }
-      });
+      showAdminPinBanner(res.pin, res.code?.max_uses || 5, "New Guest PIN");
+      loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("admin-guest-requests-tbody")?.addEventListener("click", async (e) => {
+    const appBtn = e.target.closest("button[data-admin-approve-req]");
+    if (appBtn) {
+      const rid = Number(appBtn.dataset.adminApproveReq);
+      try {
+        const res = await api(`/api/admin/guest-requests/${rid}/approve`, {
+          method: "POST",
+          body: JSON.stringify({
+            minutes_valid: Number(document.getElementById("admin-guest-minutes")?.value || 60),
+            max_uses: Number(document.getElementById("admin-guest-uses")?.value || 5),
+          }),
+        });
+        showAdminPinBanner(res.pin, res.code?.max_uses || 5, `Approved PIN for ${res.request?.guest_name || "Guest"}`);
+        showToast(`Approved Guest PIN for ${res.request?.guest_name || "visitor"}!`, "success");
+        loadAdminPanel();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+      return;
+    }
+    const rejBtn = e.target.closest("button[data-admin-reject-req]");
+    if (!rejBtn) return;
+    const rid = Number(rejBtn.dataset.adminRejectReq);
+    try {
+      await api(`/api/admin/guest-requests/${rid}/reject`, { method: "POST" });
+      showToast(`Declined Guest PIN request #${rid}.`, "info");
       loadAdminPanel();
     } catch (err) {
       showToast(err.message, "error");

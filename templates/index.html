@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='18') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='19') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
@@ -85,7 +85,7 @@
           First time here? Create an account
         </button>
         <button type="button" id="show-guest-pin-btn" class="btn btn-sm btn-ghost auth-switch-btn">
-          Have a Guest Access PIN? Temporary Login →
+          Use / Request Temporary Guest PIN →
         </button>
       </form>
 
@@ -138,7 +138,7 @@
           Already have an account? Sign In
         </button>
         <button type="button" id="show-guest-from-reg-btn" class="btn btn-sm btn-ghost auth-switch-btn">
-          Have a Guest Access PIN? Temporary Login →
+          Use / Request Temporary Guest PIN →
         </button>
       </form>
 
@@ -190,6 +190,41 @@
           <input id="guest-pin" type="text" placeholder="e.g. NG-7K4M92" required />
         </div>
         <button type="submit" class="btn btn-primary btn-start">Enter as Temporary Guest →</button>
+
+        <div class="auth-box stack-form" style="margin-top:6px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span class="muted" style="font-size:0.86rem;">Don't have a Guest PIN yet?</span>
+            <button type="button" id="toggle-guest-request-btn" class="btn btn-sm btn-secondary">
+              Request PIN from Super Admin
+            </button>
+          </div>
+          <div id="guest-request-panel" class="stack-form hidden" style="margin-top:8px;">
+            <div class="two-col">
+              <div class="form-group">
+                <label for="guest-req-name">Your Name</label>
+                <input id="guest-req-name" type="text" maxlength="60" placeholder="e.g. Rahul" />
+              </div>
+              <div class="form-group">
+                <label for="guest-req-email">Email (optional)</label>
+                <input id="guest-req-email" type="email" maxlength="120" placeholder="you@example.com" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="guest-req-reason">Reason / Note (optional)</label>
+              <input id="guest-req-reason" type="text" maxlength="200" placeholder="e.g. Security audit / review access" />
+            </div>
+            <button type="button" id="submit-guest-request-btn" class="btn btn-secondary">
+              Send Guest PIN Request →
+            </button>
+          </div>
+          <div id="guest-request-status-box" class="auth-alert auth-alert-warn hidden" style="margin-top:8px;">
+            <div id="guest-req-status-text">Waiting for Super Admin approval...</div>
+            <button type="button" id="guest-req-activate-btn" class="btn btn-sm btn-primary hidden" style="margin-top:8px;">
+              Access Approved! Enter NetGuard →
+            </button>
+          </div>
+        </div>
+
         <button type="button" id="guest-back-btn" class="btn btn-ghost auth-switch-btn">
           ← Back to Sign In
         </button>
@@ -1275,6 +1310,29 @@
                 </tbody>
               </table>
             </div>
+
+            <div style="margin-top:16px;">
+              <div class="card-header" style="margin-bottom:8px;">
+                <h3 style="font-size:0.98rem;">Guest PIN Requests from Users</h3>
+                <span id="admin-guest-req-badge" class="badge badge-muted">0 Pending</span>
+              </div>
+              <div class="table-wrap compact-table">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Requester</th>
+                      <th>IP</th>
+                      <th>Reason</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="admin-guest-requests-tbody">
+                    <tr><td colspan="5" class="empty-cell">No guest PIN requests yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
 
           <div class="card">
@@ -1463,6 +1521,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='18') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='19') }}"></script>
 </body>
 </html>
