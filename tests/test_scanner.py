@@ -481,6 +481,35 @@ class TestAppIntegration(unittest.TestCase):
         self.assertEqual(ov_after["visits"], [])
         self.assertEqual(ov_after["visitors_summary"], [])
 
+        # Visitor login HTML never contains any Super Admin button or setup toggle
+        pub_html = self.client.get("/").get_data(as_text=True)
+        self.assertNotIn("open-admin-auth-btn", pub_html)
+        self.assertNotIn("open-admin-auth-wrap", pub_html)
+
+        # Environment variable bootstrap configures Super Admin automatically on fresh DB
+        import os as _os
+        env_db = Path(self.tmp_dir.name) / "env_boot.db"
+        orig_u, orig_p = _os.environ.get("NETGUARD_ADMIN_USER"), _os.environ.get("NETGUARD_ADMIN_PASS")
+        try:
+            _os.environ["NETGUARD_ADMIN_USER"] = "render_owner"
+            _os.environ["NETGUARD_ADMIN_PASS"] = "RenderPass123!"
+            env_app = create_app(db_path=env_db, start_scheduler=False)
+            env_client = env_app.test_client()
+            self.assertTrue(env_client.get("/api/auth/status").get_json()["has_admin"])
+            self.assertEqual(
+                env_client.post("/api/admin/login", json={"username": "render_owner", "password": "RenderPass123!"}).status_code,
+                200,
+            )
+        finally:
+            if orig_u is None:
+                _os.environ.pop("NETGUARD_ADMIN_USER", None)
+            else:
+                _os.environ["NETGUARD_ADMIN_USER"] = orig_u
+            if orig_p is None:
+                _os.environ.pop("NETGUARD_ADMIN_PASS", None)
+            else:
+                _os.environ["NETGUARD_ADMIN_PASS"] = orig_p
+
     def test_login_enhancements_lockout_recovery_profile_and_admin_reset(self):
         # Confirm password mismatch rejected
         bad_reg = self.client.post(

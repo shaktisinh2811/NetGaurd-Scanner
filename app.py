@@ -50,6 +50,9 @@ def _configure_logging() -> logging.Logger:
 
 
 def _load_or_create_secret() -> bytes:
+    env_secret = os.environ.get("FLASK_SECRET_KEY", "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     secret_file = DATA_DIR / ".flask_secret"
     if secret_file.exists():
@@ -66,6 +69,13 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
     app.permanent_session_lifetime = timedelta(days=14)
     logger = _configure_logging()
     db = Database(db_path) if db_path else Database()
+    env_admin_user = os.environ.get("NETGUARD_ADMIN_USER", "").strip()
+    env_admin_pass = os.environ.get("NETGUARD_ADMIN_PASS", "")
+    if env_admin_user and env_admin_pass and not db.has_super_admin():
+        try:
+            db.setup_super_admin(env_admin_user, env_admin_pass, allow_overwrite=False)
+        except (ValueError, PermissionError) as exc:
+            logger.warning("Skipped NETGUARD_ADMIN_* env setup: %s", exc)
     scan_manager = ScanManager()
     scheduler = ScanScheduler(db, scan_manager, logger)
     if start_scheduler:
@@ -1275,9 +1285,6 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
             res = run_dns_lookup(target)
             _log_visit("DNS_LOOKUP", details=f"DNS lookup for {target}")
             return jsonify(res)
-        except PermissionError as exc:
-            db.add_log("WARN", "SCAN_QUOTA_EXCEEDED", f"Target='{target_raw}' Reason={exc}", user_id=uid)
-            return jsonify({"error": str(exc)}), 429
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
 
@@ -1286,4 +1293,6 @@ def create_app(db_path=None, start_scheduler: bool = True) -> Flask:
 application = create_app()
 
 if __name__ == "__main__":
-    application.run(host="127.0.0.1", port=5000, debug=False)
+    port = int(os.environ.get("PORT", "5000"))
+    host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
+    application.run(host=host, port=port, debug=False)

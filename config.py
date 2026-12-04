@@ -1,10 +1,11 @@
 """Configuration constants, scan speed profiles, service mappings, and defaults."""
 
+import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-LOG_DIR = BASE_DIR / "logs"
+DATA_DIR = Path(os.environ.get("NETGUARD_DATA_DIR", str(BASE_DIR / "data")))
+LOG_DIR = Path(os.environ.get("NETGUARD_LOG_DIR", str(BASE_DIR / "logs")))
 DB_PATH = DATA_DIR / "port_scanner.db"
 LOG_FILE = LOG_DIR / "scanner.log"
 

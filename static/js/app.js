@@ -256,19 +256,12 @@ function saveRememberedEmail(email, remember) {
   } catch (_) {}
 }
 
-function syncAdminEntryVisibility() {
-  const wrap = document.getElementById("open-admin-auth-wrap");
-  if (!wrap) return;
-  wrap.classList.toggle("hidden", Boolean(state.hasAdmin || state.isSuperAdmin));
-}
-
 function showAuthScreen(mode = "login", prefillEmail = "") {
   document.getElementById("main-app-shell").classList.add("hidden");
   document.getElementById("welcome-screen").classList.add("hidden");
   document.getElementById("lock-screen").classList.add("hidden");
   document.getElementById("admin-auth-screen").classList.add("hidden");
   document.getElementById("auth-screen").classList.remove("hidden");
-  syncAdminEntryVisibility();
 
   const loginForm = document.getElementById("login-form");
   const regForm = document.getElementById("register-form");
@@ -1149,7 +1142,6 @@ function updateSidebarUser(user) {
     box.classList.add("hidden");
   }
   document.getElementById("nav-admin-btn").classList.toggle("hidden", !state.isSuperAdmin);
-  syncAdminEntryVisibility();
 }
 
 async function checkAuthStatus() {
@@ -2156,10 +2148,6 @@ function initEvents() {
     } catch (err) {
       showToast(err.message, "error");
     }
-  });
-  document.getElementById("open-admin-auth-btn").addEventListener("click", async () => {
-    await checkAuthStatus();
-    showAdminAuthScreen();
   });
   document.getElementById("back-to-user-auth-btn").addEventListener("click", () => {
     if (window.location.pathname === "/admin") {

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='16') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='17') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
@@ -191,12 +191,6 @@
           ← Back to Sign In
         </button>
       </form>
-
-      <div id="open-admin-auth-wrap" class="admin-entry-wrap hidden">
-        <button type="button" id="open-admin-auth-btn" class="btn btn-sm btn-ghost auth-switch-btn">
-          Super Admin Setup (Owner Only) →
-        </button>
-      </div>
     </div>
   </section>
 
@@ -1466,6 +1460,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='16') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='17') }}"></script>
 </body>
 </html>
