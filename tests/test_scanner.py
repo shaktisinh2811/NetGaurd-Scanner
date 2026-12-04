@@ -1045,6 +1045,158 @@ class TestAppIntegration(unittest.TestCase):
             else:
                 os.environ["NETGUARD_ADMIN_PASS"] = old_p
 
+    def test_postgresql_adapter_translation_dotenv_and_shared_db_lifecycle(self):
+        """Verify PostgreSQL SQL translation, .env loading, and shared local+Render Postgres DB flow."""
+        import os
+        import sqlite3
+        from unittest.mock import patch
+
+        from config import _load_dotenv
+        from storage.database import Database, normalize_database_url, translate_sql_to_postgres
+
+        self.assertEqual(normalize_database_url("postgres://u:p@host:5432/db"), "postgresql://u:p@host:5432/db")
+        ddl_pg, ret_ddl = translate_sql_to_postgres("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        self.assertIn("SERIAL PRIMARY KEY", ddl_pg)
+        self.assertFalse(ret_ddl)
+
+        ins_pg, ret_ins = translate_sql_to_postgres("INSERT INTO users (email) VALUES (?)")
+        self.assertEqual(ins_pg, "INSERT INTO users (email) VALUES (%s) RETURNING id")
+        self.assertTrue(ret_ins)
+
+        set_pg, ret_set = translate_sql_to_postgres(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING"
+        )
+        self.assertNotIn("RETURNING", set_pg)
+        self.assertFalse(ret_set)
+
+        # Verify .env loading does not override pre-set env vars
+        env_path = Path(self.tmp_dir.name) / ".env"
+        env_path.write_text('DATABASE_URL="postgres://from_env"\nCUSTOM_TEST_KEY=from_dotenv\n', encoding="utf-8")
+        old_db_env = os.environ.get("DATABASE_URL")
+        old_custom = os.environ.get("CUSTOM_TEST_KEY")
+        os.environ["DATABASE_URL"] = "postgresql://already_set"
+        os.environ.pop("CUSTOM_TEST_KEY", None)
+        try:
+            _load_dotenv(env_path)
+            self.assertEqual(os.environ.get("DATABASE_URL"), "postgresql://already_set")
+            self.assertEqual(os.environ.get("CUSTOM_TEST_KEY"), "from_dotenv")
+        finally:
+            if old_db_env is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = old_db_env
+            if old_custom is None:
+                os.environ.pop("CUSTOM_TEST_KEY", None)
+            else:
+                os.environ["CUSTOM_TEST_KEY"] = old_custom
+
+        # Simulate two apps (local start_scanner + Render) talking to a shared PostgreSQL backend
+        backing_path = Path(self.tmp_dir.name) / "pg_sim.sqlite"
+        executed_pg_sql = []
+
+        class _FakePgCursor:
+            def __init__(self, sq_cur):
+                self._sq = sq_cur
+                self.rowcount = sq_cur.rowcount
+
+            def fetchone(self):
+                row = self._sq.fetchone()
+                return dict(row) if row is not None else None
+
+            def fetchall(self):
+                return [dict(r) for r in self._sq.fetchall()]
+
+        class _FakePgRawConn:
+            def __init__(self):
+                self._sq = sqlite3.connect(str(backing_path), timeout=30.0)
+                self._sq.row_factory = sqlite3.Row
+
+            def __enter__(self):
+                self._sq.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return self._sq.__exit__(exc_type, exc_val, exc_tb)
+
+            def close(self):
+                self._sq.close()
+
+            def cursor(self):
+                class _Ctx:
+                    def __init__(self, outer):
+                        self.outer = outer
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def executemany(self, sql, rows):
+                        executed_pg_sql.append(sql)
+                        self.outer._sq.executemany(sql.replace("%s", "?"), rows)
+
+                return _Ctx(self)
+
+            def execute(self, sql, params=()):
+                executed_pg_sql.append(sql)
+                self.assert_no_sqlite_leaks(sql)
+                if "pg_advisory_xact_lock" in sql:
+                    return _FakePgCursor(self._sq.execute("SELECT 1"))
+                if "information_schema.columns" in sql:
+                    tbl = params[0]
+                    return _FakePgCursor(self._sq.execute(f"PRAGMA table_info({tbl})"))
+                sq_sql = sql.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT").replace("%s", "?")
+                return _FakePgCursor(self._sq.execute(sq_sql, params))
+
+            @staticmethod
+            def assert_no_sqlite_leaks(sql_txt):
+                assert "?" not in sql_txt, f"Untranslated placeholder in PG SQL: {sql_txt}"
+                assert "AUTOINCREMENT" not in sql_txt.upper(), f"Untranslated AUTOINCREMENT in PG SQL: {sql_txt}"
+                assert "PRAGMA" not in sql_txt.upper(), f"PRAGMA leaked to PG SQL: {sql_txt}"
+
+        def _fake_connect(url, row_factory=None, connect_timeout=15):
+            self.assertTrue(url.startswith("postgresql://"))
+            return _FakePgRawConn()
+
+        import storage.database as db_mod
+
+        class _FakePsycopg:
+            connect = staticmethod(_fake_connect)
+
+        with patch.object(db_mod, "psycopg", _FakePsycopg):
+            pg_url = "postgres://netguard:secret@db.example.com:5432/netguard"
+            render_app = create_app(start_scheduler=False, seed_default_admin=True, database_url=pg_url)
+            local_app = create_app(start_scheduler=False, seed_default_admin=True, database_url=pg_url)
+            self.assertEqual(render_app.config["NETGUARD_DB_BACKEND"], "postgres")
+            self.assertEqual(local_app.config["NETGUARD_DB_BACKEND"], "postgres")
+
+            rc = render_app.test_client()
+            lc = local_app.test_client()
+
+            # Register user on Render app -> immediately visible in local Super Admin
+            self.assertEqual(
+                rc.post(
+                    "/api/auth/register",
+                    json={"first_name": "Cloud", "last_name": "User", "email": "cloud@example.com", "password": "CloudUser1!"},
+                ).status_code,
+                201,
+            )
+            self.assertEqual(
+                lc.post("/api/admin/login", json={"username": "shaktisinh@28", "password": "Shaktisinh@./2802#"}).status_code,
+                200,
+            )
+            ov = lc.get("/api/admin/overview").get_json()
+            self.assertIn("cloud@example.com", [u["email"] for u in ov["users"]])
+
+            # Local Super Admin creates Guest PIN -> Render visitor logs in with it immediately
+            pin = lc.post("/api/admin/guest-codes", json={"label": "PG Guest", "minutes_valid": 30, "max_uses": 3}).get_json()["pin"]
+            self.assertEqual(rc.post("/api/auth/guest-login", json={"pin": pin}).status_code, 200)
+            self.assertEqual(rc.get("/api/dashboard").status_code, 200)
+
+        self.assertTrue(any("SERIAL PRIMARY KEY" in s for s in executed_pg_sql))
+        self.assertTrue(any("RETURNING id" in s for s in executed_pg_sql))
+
 
 if __name__ == "__main__":
     unittest.main()

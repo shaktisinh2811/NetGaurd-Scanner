@@ -4,8 +4,33 @@ import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_dotenv(env_file: Path) -> None:
+    """Load simple KEY=VALUE pairs from local .env without overriding existing env vars."""
+    if not env_file.is_file():
+        return
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            if key:
+                os.environ.setdefault(key, val)
+    except OSError:
+        pass
+
+
+_load_dotenv(BASE_DIR / ".env")
+
 DATA_DIR = Path(os.environ.get("NETGUARD_DATA_DIR", str(BASE_DIR / "data")))
 LOG_DIR = Path(os.environ.get("NETGUARD_LOG_DIR", str(BASE_DIR / "logs")))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DB_PATH = DATA_DIR / "port_scanner.db"
 LOG_FILE = LOG_DIR / "scanner.log"
 

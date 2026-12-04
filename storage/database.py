@@ -1,4 +1,4 @@
-"""SQLite persistence layer for scan history, port results, settings, and activity logs."""
+"""Database persistence layer (SQLite & PostgreSQL) for NetGuard scanner, auth, and audit logs."""
 
 import hashlib
 import hmac
@@ -13,11 +13,19 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # Optional unless DATABASE_URL is configured
+    psycopg = None
+    dict_row = None
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 from config import (
+    DATABASE_URL,
     DB_PATH,
     DEFAULT_SETTINGS,
     MAX_TIMEOUT_SEC,
@@ -31,6 +39,117 @@ from scanner.totp import build_otpauth_uri, generate_totp_secret, verify_totp
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 60
 
+_AUTOINC_RE = re.compile(r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", re.IGNORECASE)
+_PRAGMA_INFO_RE = re.compile(r"^\s*PRAGMA\s+table_info\(([^)]+)\)\s*;?\s*$", re.IGNORECASE)
+_PRAGMA_ANY_RE = re.compile(r"^\s*PRAGMA\b", re.IGNORECASE)
+_INSERT_TABLE_RE = re.compile(r"^\s*INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)", re.IGNORECASE)
+
+
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize postgres:// URLs (used by some PaaS providers) to postgresql://."""
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+def translate_sql_to_postgres(sql: str, *, allow_returning: bool = True) -> Tuple[str, bool]:
+    """Convert internal SQLite-flavored SQL statements to PostgreSQL syntax."""
+    translated = _AUTOINC_RE.sub("SERIAL PRIMARY KEY", sql)
+    translated = translated.replace("?", "%s")
+    upper = translated.upper()
+    appended_returning = False
+    if allow_returning:
+        match = _INSERT_TABLE_RE.match(translated)
+        if match and match.group(1).lower() != "settings":
+            if "RETURNING" not in upper and "ON CONFLICT" not in upper:
+                translated = translated.rstrip().rstrip(";") + " RETURNING id"
+                appended_returning = True
+    return translated, appended_returning
+
+
+class _EmptyCursor:
+    """No-op cursor returned for SQLite-only PRAGMAs on PostgreSQL."""
+
+    rowcount = 0
+    lastrowid = None
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+
+class _PgCursor:
+    """Thin cursor wrapper exposing sqlite3-compatible attributes over psycopg."""
+
+    def __init__(self, raw_cursor, lastrowid: Optional[int] = None) -> None:
+        self._raw = raw_cursor
+        self.lastrowid = lastrowid
+        self.rowcount = raw_cursor.rowcount
+
+    def fetchone(self):
+        return self._raw.fetchone()
+
+    def fetchall(self):
+        return self._raw.fetchall()
+
+
+class _PgConnection:
+    """Connection wrapper adapting psycopg connections to the sqlite3 API used by Database."""
+
+    def __init__(self, raw_conn) -> None:
+        self._raw = raw_conn
+
+    def __enter__(self):
+        self._raw.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._raw.__exit__(exc_type, exc_val, exc_tb)
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def execute(self, sql: str, params=()):
+        pragma_info = _PRAGMA_INFO_RE.match(sql or "")
+        if pragma_info:
+            table_name = pragma_info.group(1).strip().strip('"\'`')
+            cur = self._raw.execute(
+                "SELECT column_name AS name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = %s "
+                "ORDER BY ordinal_position",
+                (table_name,),
+            )
+            return _PgCursor(cur)
+        if _PRAGMA_ANY_RE.match(sql or ""):
+            return _EmptyCursor()
+
+        pg_sql, appended_returning = translate_sql_to_postgres(sql, allow_returning=True)
+        cur = self._raw.execute(pg_sql, params or ())
+        lastrowid = None
+        if appended_returning:
+            row = cur.fetchone()
+            if row is not None:
+                lastrowid = int(row["id"])
+        return _PgCursor(cur, lastrowid=lastrowid)
+
+    def executemany(self, sql: str, seq_of_params) -> _EmptyCursor:
+        rows = list(seq_of_params)
+        if not rows:
+            return _EmptyCursor()
+        pg_sql, _ = translate_sql_to_postgres(sql, allow_returning=False)
+        with self._raw.cursor() as cur:
+            cur.executemany(pg_sql, rows)
+        return _EmptyCursor()
+
+    def executescript(self, script: str) -> None:
+        for stmt in (script or "").split(";"):
+            clean = stmt.strip()
+            if clean:
+                self.execute(clean)
+
 
 class AccountLockedError(ValueError):
     """Raised when an account is temporarily locked due to failed login attempts."""
@@ -41,15 +160,43 @@ class AccountLockedError(ValueError):
 
 
 class Database:
-    """Thread-safe SQLite repository for scanner persistence."""
+    """Thread-safe SQLite / PostgreSQL repository for scanner persistence."""
 
-    def __init__(self, db_path: Path = DB_PATH) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: Optional[Path] = None, database_url: Optional[str] = None) -> None:
+        resolved_url = ""
+        if database_url is not None:
+            resolved_url = normalize_database_url(database_url)
+        elif db_path is None:
+            resolved_url = normalize_database_url(os.environ.get("DATABASE_URL") or DATABASE_URL)
+
+        if resolved_url.startswith("postgresql://"):
+            if psycopg is None:
+                raise RuntimeError(
+                    "DATABASE_URL is set to PostgreSQL, but psycopg is not installed. "
+                    "Run: pip install \"psycopg[binary]>=3.2.0\""
+                )
+            self.backend = "postgres"
+            self.database_url = resolved_url
+            self.db_path = Path(db_path) if db_path is not None else DB_PATH
+        else:
+            self.backend = "sqlite"
+            self.database_url = ""
+            self.db_path = Path(db_path) if db_path is not None else DB_PATH
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_schema()
 
     @contextmanager
-    def _session(self) -> Iterator[sqlite3.Connection]:
+    def _session(self) -> Iterator[object]:
+        if self.backend == "postgres":
+            raw_conn = psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=15)
+            conn = _PgConnection(raw_conn)
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+            return
+
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -63,6 +210,8 @@ class Database:
     def init_schema(self) -> None:
         """Create tables if missing and seed default settings."""
         with self._session() as conn:
+            if self.backend == "postgres":
+                conn.execute("SELECT pg_advisory_xact_lock(728194)")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
@@ -257,7 +406,7 @@ class Database:
 
             for key, val in DEFAULT_SETTINGS.items():
                 conn.execute(
-                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
                     (key, json.dumps(val)),
                 )
 

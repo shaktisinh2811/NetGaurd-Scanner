@@ -2171,6 +2171,13 @@ function initEvents() {
     document.getElementById("guest-request-panel")?.classList.toggle("hidden");
   });
 
+  document.getElementById("guest-request-panel")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      document.getElementById("submit-guest-request-btn")?.click();
+    }
+  });
+
   const claimGuestRequest = async (token) => {
     const res = await api(`/api/auth/guest-requests/${encodeURIComponent(token)}/claim`, {
       method: "POST",

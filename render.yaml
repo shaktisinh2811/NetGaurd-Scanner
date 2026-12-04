@@ -13,3 +13,5 @@ services:
         sync: false
       - key: NETGUARD_ADMIN_PASS
         sync: false
+      - key: DATABASE_URL
+        sync: false

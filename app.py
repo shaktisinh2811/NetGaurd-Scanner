@@ -79,6 +79,7 @@ def create_app(
     db_path=None,
     start_scheduler: bool = True,
     seed_default_admin: bool | None = None,
+    database_url: str | None = None,
 ) -> Flask:
     """Application factory for the Network Port Scanner web app."""
     app = Flask(__name__)
@@ -89,7 +90,9 @@ def create_app(
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.permanent_session_lifetime = timedelta(days=14)
     logger = _configure_logging()
-    db = Database(db_path) if db_path else Database()
+    db = Database(db_path=db_path, database_url=database_url)
+    app.config["NETGUARD_DB_BACKEND"] = db.backend
+    logger.info("NetGuard initialized with %s backend", db.backend.upper())
     should_seed_default = (db_path is None) if seed_default_admin is None else bool(seed_default_admin)
     env_admin_user = os.environ.get("NETGUARD_ADMIN_USER", "").strip()
     env_admin_pass = os.environ.get("NETGUARD_ADMIN_PASS", "")

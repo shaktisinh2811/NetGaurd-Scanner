@@ -5,3 +5,4 @@ data/
 logs/
 *.db
 .pytest_cache/
+.env
