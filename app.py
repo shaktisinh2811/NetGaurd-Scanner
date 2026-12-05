@@ -730,6 +730,17 @@ def create_app(
         db.add_log("INFO", "ADMIN_VISITS_CLEARED", f"Super Admin cleared {count} visitor log(s)")
         return jsonify({"cleared": count})
 
+    @app.route("/api/admin/visits/clear-visitor", methods=["POST"])
+    def api_admin_clear_single_visitor():
+        data = request.get_json(silent=True) or {}
+        vip = str(data.get("visitor_ip", "")).strip()
+        uemail = str(data.get("user_email", ""))
+        if not vip:
+            return jsonify({"error": "Visitor IP is required."}), 400
+        count = db.clear_visitor_entry(vip, uemail)
+        db.add_log("INFO", "ADMIN_VISITOR_CLEARED", f"Cleared {count} record(s) for {uemail or 'Guest'} ({vip})")
+        return jsonify({"cleared": count})
+
     @app.route("/api/admin/users/<int:user_id>/approve", methods=["POST"])
     def api_admin_approve_user(user_id: int):
         data = request.get_json(silent=True) or {}
@@ -829,10 +840,14 @@ def create_app(
         db.add_log("INFO", "ADMIN_IP_RULE_DELETED", f"Deleted IP rule #{rule_id}")
         return jsonify({"deleted": True, "id": rule_id})
 
-    @app.route("/api/admin/guest-codes", methods=["GET", "POST"])
+    @app.route("/api/admin/guest-codes", methods=["GET", "POST", "DELETE"])
     def api_admin_guest_codes():
         if request.method == "GET":
             return jsonify({"guest_codes": db.list_guest_codes()})
+        if request.method == "DELETE":
+            count = db.clear_guest_codes()
+            db.add_log("INFO", "ADMIN_GUEST_PINS_CLEARED", f"Cleared {count} temporary guest PIN(s)")
+            return jsonify({"cleared": count})
         data = request.get_json(silent=True) or {}
         try:
             created = db.create_guest_code(
@@ -852,9 +867,20 @@ def create_app(
         db.add_log("INFO", "ADMIN_GUEST_PIN_REVOKED", f"Revoked guest code #{code_id}")
         return jsonify({"deleted": True, "id": code_id})
 
-    @app.route("/api/admin/guest-requests", methods=["GET"])
+    @app.route("/api/admin/guest-requests", methods=["GET", "DELETE"])
     def api_admin_guest_requests():
+        if request.method == "DELETE":
+            count = db.clear_guest_requests()
+            db.add_log("INFO", "ADMIN_GUEST_REQUESTS_CLEARED", f"Cleared {count} guest PIN request(s)")
+            return jsonify({"cleared": count})
         return jsonify({"guest_requests": db.list_guest_requests()})
+
+    @app.route("/api/admin/guest-requests/<int:req_id>", methods=["DELETE"])
+    def api_admin_delete_guest_request(req_id: int):
+        if not db.delete_guest_request(req_id):
+            return jsonify({"error": "Guest PIN request not found."}), 404
+        db.add_log("INFO", "ADMIN_GUEST_REQUEST_DELETED", f"Deleted guest PIN request #{req_id}")
+        return jsonify({"deleted": True, "id": req_id})
 
     @app.route("/api/admin/guest-requests/<int:req_id>/approve", methods=["POST"])
     def api_admin_approve_guest_request(req_id: int):

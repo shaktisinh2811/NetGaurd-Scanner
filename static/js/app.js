@@ -1383,11 +1383,13 @@ function renderAdminTables() {
           const actions = r.status === "pending"
             ? `<div class="btn-row">
                  <button type="button" class="btn btn-sm btn-primary" data-admin-approve-req="${r.id}">Approve &amp; Grant</button>
-                 <button type="button" class="btn btn-sm btn-danger" data-admin-reject-req="${r.id}">Decline</button>
+                 <button type="button" class="btn btn-sm btn-ghost" data-admin-reject-req="${r.id}">Decline</button>
+                 <button type="button" class="btn btn-sm btn-danger" data-admin-del-guest-req="${r.id}">Clear</button>
                </div>`
-            : r.status === "approved" && r.approved_pin
-              ? `<span class="mono badge badge-cyan">${escapeHtml(r.approved_pin)}</span>`
-              : '<span class="muted">—</span>';
+            : `<div class="btn-row">
+                 ${r.status === "approved" && r.approved_pin ? `<span class="mono badge badge-cyan">${escapeHtml(r.approved_pin)}</span>` : ""}
+                 <button type="button" class="btn btn-sm btn-danger" data-admin-del-guest-req="${r.id}">Clear</button>
+               </div>`;
           return `
           <tr>
             <td>
@@ -1444,7 +1446,7 @@ function renderAdminTables() {
   const vsBody = document.getElementById("admin-visitors-summary-tbody");
   const vsList = data.visitors_summary || [];
   if (vsList.length === 0) {
-    vsBody.innerHTML = '<tr><td colspan="7" class="empty-cell">No visitors tracked yet.</td></tr>';
+    vsBody.innerHTML = '<tr><td colspan="8" class="empty-cell">No visitors tracked yet.</td></tr>';
   } else {
     vsBody.innerHTML = vsList
       .map((vs) => {
@@ -1460,6 +1462,7 @@ function renderAdminTables() {
           <td>${eventBadgeHtml(vs.last_event)}</td>
           <td>${formatDate(vs.first_seen)}</td>
           <td>${formatDate(vs.last_seen)}</td>
+          <td><button type="button" class="btn btn-sm btn-danger" data-admin-clear-visitor-ip="${escapeHtml(vs.visitor_ip)}" data-admin-clear-visitor-email="${escapeHtml(vs.user_email || "")}">Clear</button></td>
         </tr>`;
       })
       .join("");
@@ -2592,12 +2595,70 @@ function initEvents() {
       return;
     }
     const rejBtn = e.target.closest("button[data-admin-reject-req]");
-    if (!rejBtn) return;
-    const rid = Number(rejBtn.dataset.adminRejectReq);
+    if (rejBtn) {
+      const rid = Number(rejBtn.dataset.adminRejectReq);
+      try {
+        await api(`/api/admin/guest-requests/${rid}/reject`, { method: "POST" });
+        showToast(`Declined Guest PIN request #${rid}.`, "info");
+        loadAdminPanel();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+      return;
+    }
+    const delBtn = e.target.closest("button[data-admin-del-guest-req]");
+    if (!delBtn) return;
+    const rid = Number(delBtn.dataset.adminDelGuestReq);
     try {
-      await api(`/api/admin/guest-requests/${rid}/reject`, { method: "POST" });
-      showToast(`Declined Guest PIN request #${rid}.`, "info");
+      await api(`/api/admin/guest-requests/${rid}`, { method: "DELETE" });
+      showToast(`Cleared guest request #${rid}.`, "success");
       loadAdminPanel();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("clear-admin-guest-codes-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/admin/guest-codes", { method: "DELETE" });
+      document.getElementById("admin-new-pin-banner")?.classList.add("hidden");
+      await loadAdminPanel();
+      showToast(`Cleared ${res.cleared ?? 0} guest PIN(s) & guest scan data.`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("clear-admin-guest-requests-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/admin/guest-requests", { method: "DELETE" });
+      await loadAdminPanel();
+      showToast(`Cleared ${res.cleared ?? 0} guest PIN request(s).`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("admin-visitors-summary-tbody")?.addEventListener("click", async (e) => {
+    const clrBtn = e.target.closest("button[data-admin-clear-visitor-ip]");
+    if (!clrBtn) return;
+    const visitor_ip = clrBtn.dataset.adminClearVisitorIp || "";
+    const user_email = clrBtn.dataset.adminClearVisitorEmail || "";
+    try {
+      const res = await api("/api/admin/visits/clear-visitor", {
+        method: "POST",
+        body: JSON.stringify({ visitor_ip, user_email }),
+      });
+      await loadAdminPanel();
+      showToast(`Cleared ${res.cleared ?? 0} record(s) for ${user_email || visitor_ip}.`, "success");
     } catch (err) {
       showToast(err.message, "error");
     }

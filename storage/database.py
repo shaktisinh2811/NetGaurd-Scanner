@@ -1678,10 +1678,29 @@ class Database:
         rec = next((c for c in self.list_guest_codes() if c["id"] == cid), None)
         return {"pin": pin, "code": rec}
 
+    @staticmethod
+    def _delete_guest_scoped_rows(conn, code_id: Optional[int] = None) -> None:
+        if code_id is not None:
+            scoped_uid = -int(code_id)
+            conn.execute("DELETE FROM schedules WHERE user_id = ?", (scoped_uid,))
+            conn.execute("DELETE FROM activity_logs WHERE user_id = ?", (scoped_uid,))
+            conn.execute("DELETE FROM scans WHERE user_id = ?", (scoped_uid,))
+        else:
+            conn.execute("DELETE FROM schedules WHERE user_id < 0")
+            conn.execute("DELETE FROM activity_logs WHERE user_id < 0")
+            conn.execute("DELETE FROM scans WHERE user_id < 0")
+
     def delete_guest_code(self, code_id: int) -> bool:
         with self._session() as conn:
+            self._delete_guest_scoped_rows(conn, code_id=int(code_id))
             cur = conn.execute("DELETE FROM guest_codes WHERE id = ?", (int(code_id),))
             return cur.rowcount > 0
+
+    def clear_guest_codes(self) -> int:
+        with self._session() as conn:
+            self._delete_guest_scoped_rows(conn, code_id=None)
+            cur = conn.execute("DELETE FROM guest_codes")
+            return cur.rowcount
 
     def verify_guest_code(self, pin: str) -> Optional[Dict[str, object]]:
         clean_pin = (pin or "").strip().upper()
@@ -1843,6 +1862,29 @@ class Database:
                 (int(request_id),),
             ).fetchone()
             return dict(row) if row else None
+
+    def delete_guest_request(self, request_id: int) -> bool:
+        with self._session() as conn:
+            cur = conn.execute("DELETE FROM guest_requests WHERE id = ?", (int(request_id),))
+            return cur.rowcount > 0
+
+    def clear_guest_requests(self) -> int:
+        with self._session() as conn:
+            cur = conn.execute("DELETE FROM guest_requests")
+            return cur.rowcount
+
+    def clear_visitor_entry(self, visitor_ip: str, user_email: str = "") -> int:
+        """Delete visit logs for one specific visitor IP and actor label."""
+        clean_ip = (visitor_ip or "").strip()
+        clean_actor = str(user_email or "")
+        if not clean_ip:
+            return 0
+        with self._session() as conn:
+            cur = conn.execute(
+                "DELETE FROM visit_logs WHERE visitor_ip = ? AND user_email = ?",
+                (clean_ip, clean_actor),
+            )
+            return cur.rowcount
 
     def clear_visit_logs(self) -> int:
         """Delete all recorded visitor and access tracking logs."""

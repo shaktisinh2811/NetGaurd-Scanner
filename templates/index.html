@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='22') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='23') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
@@ -1217,10 +1217,11 @@
                   <th>Last Event</th>
                   <th>First Seen</th>
                   <th>Last Seen</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody id="admin-visitors-summary-tbody">
-                <tr><td colspan="7" class="empty-cell">No visitors tracked yet.</td></tr>
+                <tr><td colspan="8" class="empty-cell">No visitors tracked yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1287,7 +1288,10 @@
           <div class="card">
             <div class="card-header">
               <h2>Temporary Guest Access PINs</h2>
-              <span class="badge badge-cyan">Guest Access</span>
+              <div class="btn-row">
+                <span class="badge badge-cyan">Guest Access</span>
+                <button type="button" id="clear-admin-guest-codes-btn" class="btn btn-sm btn-danger">Clear PINs</button>
+              </div>
             </div>
             <div id="admin-new-pin-banner" class="auth-alert auth-alert-warn hidden" style="margin-bottom:12px;"></div>
             <form id="admin-guest-form" class="stack-form" style="margin-bottom:14px;">
@@ -1326,7 +1330,10 @@
             <div style="margin-top:16px;">
               <div class="card-header" style="margin-bottom:8px;">
                 <h3 style="font-size:0.98rem;">Guest PIN Requests from Users</h3>
-                <span id="admin-guest-req-badge" class="badge badge-muted">0 Pending</span>
+                <div class="btn-row">
+                  <span id="admin-guest-req-badge" class="badge badge-muted">0 Pending</span>
+                  <button type="button" id="clear-admin-guest-requests-btn" class="btn btn-sm btn-danger">Clear Requests</button>
+                </div>
               </div>
               <div class="table-wrap compact-table">
                 <table class="data-table">
@@ -1533,6 +1540,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='22') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='23') }}"></script>
 </body>
 </html>

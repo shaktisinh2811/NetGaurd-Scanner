@@ -1312,6 +1312,68 @@ class TestAppIntegration(unittest.TestCase):
         self.assertIn("203.0.113.88", [v["visitor_ip"] for v in ov["visits"]])
         self.assertIn("203.0.113.88", self.client.get("/api/admin/export/csv").data.decode("utf-8"))
 
+    def test_super_admin_guest_user_clear_and_delete_controls(self):
+        """Super Admin can clear a specific guest visitor, delete guest requests, and clear guest PINs + scans."""
+        self.assertEqual(self.client.post("/api/admin/setup", json={"username": "adm_gclr", "password": "AdmGClr1!"}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/login", json={"username": "adm_gclr", "password": "AdmGClr1!"}).status_code, 200)
+
+        # Create 2 Guest PINs and 2 Guest PIN Requests
+        pin_res = self.client.post("/api/admin/guest-codes", json={"label": "Temp Guest 1", "minutes_valid": 30, "max_uses": 3})
+        self.assertEqual(pin_res.status_code, 201)
+        pin1 = pin_res.get_json()["pin"]
+
+        g_client = self.app.test_client()
+        self.assertEqual(
+            g_client.post("/api/auth/guest-login", headers={"X-Forwarded-For": "198.51.100.10"}, json={"guest_name": "GuestOne", "pin": pin1}).status_code,
+            200,
+        )
+        # Run a quick guest scan so guest-scoped scan history exists
+        sc = g_client.post(
+            "/api/scans",
+            headers={"X-Forwarded-For": "198.51.100.10"},
+            json={"target": "127.0.0.1", "ports": str(self.open_port), "speed": "fast", "authorized": True},
+        )
+        self.assertEqual(sc.status_code, 202)
+        for _ in range(40):
+            st = g_client.get(f"/api/scans/{sc.get_json()['scan_id']}/status").get_json()
+            if st["status"] != "running":
+                break
+            time.sleep(0.1)
+
+        # Another visitor visits from a different IP
+        other = self.app.test_client()
+        other.get("/", headers={"X-Forwarded-For": "198.51.100.20"})
+
+        # Two guest PIN requests
+        r1 = other.post("/api/auth/guest-requests", headers={"X-Forwarded-For": "198.51.100.20"}, json={"guest_name": "ReqA", "reason": "Audit A"}).get_json()["request"]
+        r2 = other.post("/api/auth/guest-requests", headers={"X-Forwarded-For": "198.51.100.20"}, json={"guest_name": "ReqB", "reason": "Audit B"}).get_json()["request"]
+
+        # Clear ONLY GuestOne's visitor records without deleting 198.51.100.20
+        clr_vis = self.client.post(
+            "/api/admin/visits/clear-visitor",
+            json={"visitor_ip": "198.51.100.10", "user_email": "Guest: GuestOne"},
+        )
+        self.assertEqual(clr_vis.status_code, 200)
+        self.assertGreaterEqual(clr_vis.get_json()["cleared"], 1)
+        ov1 = self.client.get("/api/admin/overview").get_json()
+        self.assertFalse(any(vs["user_email"] == "Guest: GuestOne" for vs in ov1["visitors_summary"]))
+        self.assertTrue(any(vs["visitor_ip"] == "198.51.100.20" for vs in ov1["visitors_summary"]))
+
+        # Delete single guest request ReqA, then clear all remaining requests
+        self.assertEqual(self.client.delete(f"/api/admin/guest-requests/{r1['id']}").status_code, 200)
+        ov2 = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual([r["id"] for r in ov2["guest_requests"]], [r2["id"]])
+        self.assertEqual(self.client.delete("/api/admin/guest-requests").get_json()["cleared"], 1)
+
+        # Clear all Guest PINs -> removes codes AND guest-scoped scans
+        self.assertGreaterEqual(len(ov2["user_scans"]), 1)
+        clr_pins = self.client.delete("/api/admin/guest-codes")
+        self.assertEqual(clr_pins.status_code, 200)
+        self.assertGreaterEqual(clr_pins.get_json()["cleared"], 1)
+        ov3 = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual(len(ov3["guest_codes"]), 0)
+        self.assertEqual(len(ov3["user_scans"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
