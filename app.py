@@ -307,13 +307,15 @@ def create_app(
                 password=password,
                 security_question=str(data.get("security_question", "")),
                 security_answer=str(data.get("security_answer", "")),
+                mobile_no=str(data.get("mobile_no", "")),
             )
             pending = not bool(user.get("is_approved", True))
-            db.add_log("INFO", "USER_REGISTERED", f"Account created for {user['email']} (pending={pending})")
+            mob_txt = f" · Mob: {user['mobile_no']}" if user.get("mobile_no") else ""
+            db.add_log("INFO", "USER_REGISTERED", f"Account created for {user['email']}{mob_txt} (pending={pending})")
             _log_visit(
                 "USER_REGISTERED",
                 user_email=str(user["email"]),
-                details=f"{user['first_name']} {user['last_name']} created account" + (" [Pending Approval]" if pending else ""),
+                details=f"{user['first_name']} {user['last_name']} created account{mob_txt}" + (" [Pending Approval]" if pending else ""),
             )
             return jsonify({"created": True, "pending_approval": pending, "user": user}), 201
         except ValueError as exc:
@@ -322,8 +324,8 @@ def create_app(
     @app.route("/api/auth/login", methods=["POST"])
     def api_auth_login():
         data = request.get_json(silent=True) or {}
-        if "email" in data or "password" in data:
-            email = str(data.get("email", "")).strip().lower()
+        if "email" in data or "identifier" in data or "mobile_no" in data or "password" in data:
+            email = str(data.get("identifier", data.get("email", data.get("mobile_no", "")))).strip()
             password = str(data.get("password", ""))
             remember = bool(data.get("remember", False))
             otp_code = str(data.get("otp_code", "")).strip()
@@ -339,7 +341,7 @@ def create_app(
                 if verified_user is None:
                     db.add_log("WARN", "ADMIN_AUTH_FAILED", f"Failed Super Admin login attempt for '{email}'")
                     _log_visit("ADMIN_AUTH_FAILED", user_email=email, details="Failed Super Admin login attempt")
-                    return jsonify({"error": "Invalid email or password."}), 401
+                    return jsonify({"error": "Invalid email, mobile number, or password."}), 401
 
                 resp, code = _complete_admin_sign_in(verified_user, remember, otp_code)
                 return resp, code
@@ -359,15 +361,15 @@ def create_app(
                 return jsonify({"error": str(exc)}), 403
 
             if user is None:
-                db.add_log("WARN", "AUTH_FAILED", f"Invalid email/password login attempt for '{email}'")
+                db.add_log("WARN", "AUTH_FAILED", f"Invalid login attempt for '{email}'")
                 _log_visit("AUTH_FAILED", user_email=email, details="Invalid user login attempt")
-                return jsonify({"error": "Invalid email or password."}), 401
+                return jsonify({"error": "Invalid email, mobile number, or password."}), 401
 
             if user.get("totp_enabled"):
                 if not otp_code:
                     return jsonify({"requires_2fa": True, "account_type": "user"}), 200
                 if not db.verify_user_totp(int(user["id"]), otp_code):
-                    _log_visit("AUTH_FAILED", user_email=email, details="Invalid 2FA authenticator code")
+                    _log_visit("AUTH_FAILED", user_email=str(user["email"]), details="Invalid 2FA authenticator code")
                     return jsonify({"error": "Invalid 2FA authenticator code."}), 401
                 user = db.complete_user_2fa_login(int(user["id"]))
 
@@ -378,11 +380,12 @@ def create_app(
             session.pop("guest_label", None)
             session["user_id"] = user["id"]
             session["authenticated"] = True
-            db.add_log("INFO", "USER_LOGIN", f"Signed in as {user['email']}")
+            mob_txt = f" · Mob: {user['mobile_no']}" if user.get("mobile_no") else ""
+            db.add_log("INFO", "USER_LOGIN", f"Signed in as {user['email']}{mob_txt}")
             _log_visit(
                 "USER_LOGIN",
                 user_email=str(user["email"]),
-                details=f"{user['first_name']} {user['last_name']} signed in",
+                details=f"{user['first_name']} {user['last_name']} signed in{mob_txt}",
             )
             return jsonify({"authenticated": True, "user": user})
 
@@ -533,6 +536,7 @@ def create_app(
                 last_name=str(data.get("last_name", "")),
                 security_question=data.get("security_question"),
                 security_answer=data.get("security_answer"),
+                mobile_no=data.get("mobile_no"),
             )
             if updated is None:
                 return jsonify({"error": "User account not found."}), 404

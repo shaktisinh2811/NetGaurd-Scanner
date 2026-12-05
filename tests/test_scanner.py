@@ -464,7 +464,7 @@ class TestAppIntegration(unittest.TestCase):
         # Bad password on main login does not reveal admin existence
         bad_main = self.client.post("/api/auth/login", json={"email": "chief_admin", "password": "wrong"})
         self.assertEqual(bad_main.status_code, 401)
-        self.assertEqual(bad_main.get_json()["error"], "Invalid email or password.")
+        self.assertEqual(bad_main.get_json()["error"], "Invalid email, mobile number, or password.")
 
         # Valid Super Admin creds on main login signs into Super Admin directly
         ok_main = self.client.post("/api/auth/login", json={"email": "chief_admin", "password": "NewOwnerPass123"})
@@ -1222,6 +1222,65 @@ class TestAppIntegration(unittest.TestCase):
 
         self.assertTrue(any("SERIAL PRIMARY KEY" in s for s in executed_pg_sql))
         self.assertTrue(any("RETURNING id" in s for s in executed_pg_sql))
+
+    def test_mobile_number_registration_login_profile_and_admin_visibility(self):
+        """Users can register with mobile_no, log in via mobile or email, update it, and Super Admin sees it."""
+        self.assertEqual(self.client.post("/api/admin/setup", json={"username": "adm_mob", "password": "AdmMobPass1!"}).status_code, 201)
+
+        # Reject invalid mobile number
+        bad_reg = self.client.post(
+            "/api/auth/register",
+            json={"first_name": "Mob", "last_name": "Test", "email": "mob@example.com", "mobile_no": "123", "password": "MobUser1!"},
+        )
+        self.assertEqual(bad_reg.status_code, 400)
+
+        # Valid registration normalizes mobile number
+        ok_reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "first_name": "Mob",
+                "last_name": "User",
+                "email": "mob@example.com",
+                "mobile_no": "+91 98765-43210",
+                "password": "MobUser1!",
+            },
+        )
+        self.assertEqual(ok_reg.status_code, 201)
+        self.assertEqual(ok_reg.get_json()["user"]["mobile_no"], "+919876543210")
+
+        # Duplicate mobile number blocked
+        dup_reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "first_name": "Dup",
+                "last_name": "User",
+                "email": "mob2@example.com",
+                "mobile_no": "+919876543210",
+                "password": "MobUser2!",
+            },
+        )
+        self.assertEqual(dup_reg.status_code, 400)
+
+        # Login with 10-digit mobile number works (also full +91 works)
+        m_login = self.client.post("/api/auth/login", json={"email": "9876543210", "password": "MobUser1!"})
+        self.assertEqual(m_login.status_code, 200)
+        self.assertEqual(m_login.get_json()["user"]["email"], "mob@example.com")
+
+        # Update mobile number via profile endpoint
+        prof = self.client.put(
+            "/api/profile",
+            json={"first_name": "Mob", "last_name": "Updated", "mobile_no": "+91 9988776655"},
+        )
+        self.assertEqual(prof.status_code, 200)
+        self.assertEqual(prof.get_json()["user"]["mobile_no"], "+919988776655")
+        self.client.post("/api/auth/logout")
+
+        # Super Admin sees mobile_no in overview & CSV export
+        self.assertEqual(self.client.post("/api/admin/login", json={"username": "adm_mob", "password": "AdmMobPass1!"}).status_code, 200)
+        ov = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual(ov["users"][0]["mobile_no"], "+919988776655")
+        csv_body = self.client.get("/api/admin/export/csv").data.decode("utf-8")
+        self.assertIn("+919988776655", csv_body)
 
 
 if __name__ == "__main__":

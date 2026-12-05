@@ -314,7 +314,7 @@ function showAuthScreen(mode = "login", prefillEmail = "") {
     if (otpInp) otpInp.value = "";
     badge.textContent = "Account Sign In";
     title.textContent = "Sign In to NetGuard";
-    sub.textContent = "Enter your email and password to access the port scanner.";
+    sub.textContent = "Enter your email or mobile number and password to access the port scanner.";
     const saved = loadRememberedEmail();
     const rememberChk = document.getElementById("login-remember");
     if (prefillEmail) {
@@ -1280,10 +1280,10 @@ function renderAdminTables() {
   const uBody = document.getElementById("admin-users-tbody");
   const users = (data.users || []).filter((u) => {
     if (!searchQ) return true;
-    return `${u.first_name} ${u.last_name} ${u.email}`.toLowerCase().includes(searchQ);
+    return `${u.first_name} ${u.last_name} ${u.email} ${u.mobile_no || ""}`.toLowerCase().includes(searchQ);
   });
   if (users.length === 0) {
-    uBody.innerHTML = '<tr><td colspan="9" class="empty-cell">No matching registered users found.</td></tr>';
+    uBody.innerHTML = '<tr><td colspan="10" class="empty-cell">No matching registered users found.</td></tr>';
   } else {
     uBody.innerHTML = users
       .map((u) => {
@@ -1306,6 +1306,7 @@ function renderAdminTables() {
           <td class="mono">#${u.id}</td>
           <td><div class="btn-row">${stateBadges}</div></td>
           <td><strong>${escapeHtml(u.first_name)} ${escapeHtml(u.last_name)}</strong></td>
+          <td class="mono">${escapeHtml(u.mobile_no || "—")}</td>
           <td>
             <div class="mono">${escapeHtml(u.email)}</div>
             <small class="muted">${u.totp_enabled ? "2FA Enabled" : "2FA Off"}</small>
@@ -1599,6 +1600,8 @@ async function loadSettings() {
         document.getElementById("profile-email-badge").textContent = state.currentUser.email || "—";
         document.getElementById("profile-first-name").value = state.currentUser.first_name || "";
         document.getElementById("profile-last-name").value = state.currentUser.last_name || "";
+        const profMob = document.getElementById("profile-mobile");
+        if (profMob) profMob.value = state.currentUser.mobile_no || "";
         if (state.currentUser.security_question) {
           const qSel = document.getElementById("profile-sec-question");
           if ([...qSel.options].some((o) => o.value === state.currentUser.security_question)) {
@@ -2722,6 +2725,7 @@ function initEvents() {
     const first_name = document.getElementById("reg-first-name").value.trim();
     const last_name = document.getElementById("reg-last-name").value.trim();
     const email = document.getElementById("reg-email").value.trim();
+    const mobile_no = document.getElementById("reg-mobile")?.value.trim() || "";
     const password = document.getElementById("reg-password").value;
     const confirm_password = document.getElementById("reg-confirm-password").value;
     const security_question = document.getElementById("reg-sec-question").value;
@@ -2737,6 +2741,7 @@ function initEvents() {
           first_name,
           last_name,
           email,
+          mobile_no,
           password,
           confirm_password,
           security_question,
@@ -2751,7 +2756,7 @@ function initEvents() {
       showToast(
         res.pending_approval
           ? "Account created! Awaiting Super Admin approval before you can sign in."
-          : "Account created! Now sign in with your email and password.",
+          : "Account created! Now sign in with your email or mobile number.",
         res.pending_approval ? "info" : "success"
       );
     } catch (err) {
@@ -2860,6 +2865,7 @@ function initEvents() {
         body: JSON.stringify({
           first_name: document.getElementById("profile-first-name").value.trim(),
           last_name: document.getElementById("profile-last-name").value.trim(),
+          mobile_no: document.getElementById("profile-mobile")?.value.trim() || "",
           security_question: document.getElementById("profile-sec-question").value,
           security_answer: document.getElementById("profile-sec-answer").value.trim(),
         }),

@@ -219,8 +219,21 @@ class Database:
                     conn.close()
                 except Exception:
                     pass
-        raw_conn = psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=15)
-        return _PgConnection(raw_conn)
+        op_err = getattr(psycopg, "OperationalError", OSError)
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                raw_conn = psycopg.connect(
+                    self.database_url,
+                    row_factory=dict_row,
+                    connect_timeout=15,
+                )
+                return _PgConnection(raw_conn)
+            except op_err as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+        raise last_exc  # type: ignore[misc]
 
     def _release_pg_conn(self, conn: _PgConnection, keep: bool = True) -> None:
         if keep and self._pg_pool is not None and not getattr(conn._raw, "closed", False) and not getattr(conn._raw, "broken", False):
@@ -269,9 +282,10 @@ class Database:
                         "WHERE table_schema = current_schema() AND ("
                         "(table_name = 'guest_requests' AND column_name = 'request_token') OR "
                         "(table_name = 'users' AND column_name = 'daily_scan_limit') OR "
+                        "(table_name = 'users' AND column_name = 'mobile_no') OR "
                         "(table_name = 'settings' AND column_name = 'key'))"
                     ).fetchone()
-                    if chk and int(chk["mig_ok"] or 0) == 3:
+                    if chk and int(chk["mig_ok"] or 0) == 4:
                         return
                 conn.execute("SELECT pg_advisory_xact_lock(728194)")
             conn.execute("PRAGMA journal_mode=WAL")
@@ -348,6 +362,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     email TEXT UNIQUE NOT NULL,
+                    mobile_no TEXT NOT NULL DEFAULT '',
                     first_name TEXT NOT NULL,
                     last_name TEXT NOT NULL,
                     password_hash TEXT NOT NULL,
@@ -478,6 +493,8 @@ class Database:
                 conn.execute("ALTER TABLE users ADD COLUMN max_ports_limit INTEGER NOT NULL DEFAULT 0")
             if "daily_scan_limit" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN daily_scan_limit INTEGER NOT NULL DEFAULT 0")
+            if "mobile_no" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN mobile_no TEXT NOT NULL DEFAULT ''")
 
             conn.executemany(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
@@ -528,7 +545,7 @@ class Database:
             if has_users and user_id:
                 row = conn.execute(
                     """
-                    SELECT id, email, first_name, last_name, security_question,
+                    SELECT id, email, mobile_no, first_name, last_name, security_question,
                            is_approved, is_blocked, totp_enabled, last_seen_at,
                            allow_public_scan, max_ports_limit, daily_scan_limit,
                            last_login_at, login_count, created_at
@@ -678,6 +695,17 @@ class Database:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
             return int(row["cnt"]) > 0
 
+    @staticmethod
+    def _normalize_mobile(raw_mobile: str, required: bool = False) -> str:
+        cleaned = re.sub(r"[\s\-().]+", "", str(raw_mobile or "").strip())
+        if not cleaned:
+            if required:
+                raise ValueError("Please enter a valid mobile number (10–15 digits).")
+            return ""
+        if not re.match(r"^\+?\d{10,15}$", cleaned):
+            raise ValueError("Mobile number must contain 10 to 15 digits (e.g. +91 9876543210 or 9876543210).")
+        return cleaned
+
     def create_user(
         self,
         email: str,
@@ -686,9 +714,11 @@ class Database:
         password: str,
         security_question: str = "",
         security_answer: str = "",
+        mobile_no: str = "",
     ) -> Dict[str, object]:
         """Validate and create a new user account with salted PBKDF2 password hash."""
         clean_email = (email or "").strip().lower()
+        clean_mobile = self._normalize_mobile(mobile_no, required=False)
         clean_first = (first_name or "").strip()
         clean_last = (last_name or "").strip()
         raw_pw = password or ""
@@ -717,36 +747,72 @@ class Database:
             existing = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
             if existing is not None:
                 raise ValueError("An account with this email already exists.")
+            if clean_mobile:
+                existing_mob = conn.execute(
+                    "SELECT id FROM users WHERE mobile_no = ?",
+                    (clean_mobile,),
+                ).fetchone()
+                if existing_mob is not None:
+                    raise ValueError("An account with this mobile number already exists.")
             cur = conn.execute(
                 """
                 INSERT INTO users (
-                    email, first_name, last_name, password_hash,
+                    email, mobile_no, first_name, last_name, password_hash,
                     security_question, security_answer_hash, is_approved, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_email, clean_first[:60], clean_last[:60], pw_hash, clean_question, ans_hash, approved_val, now),
+                (clean_email, clean_mobile, clean_first[:60], clean_last[:60], pw_hash, clean_question, ans_hash, approved_val, now),
             )
             user_id = int(cur.lastrowid)
         return self.get_user(user_id)
 
-    def authenticate_user(self, email: str, password: str) -> Optional[Dict[str, object]]:
-        """Verify email and password with brute-force lockout, returning safe user dict on match."""
-        clean_email = (email or "").strip().lower()
-        if not clean_email or not password:
+    def authenticate_user(self, email_or_mobile: str, password: str) -> Optional[Dict[str, object]]:
+        """Verify email or mobile number and password with brute-force lockout, returning safe user dict on match."""
+        raw_ident = (email_or_mobile or "").strip()
+        if not raw_ident or not password:
             return None
+        clean_email = raw_ident.lower()
+        mob_candidate = ""
+        if "@" not in raw_ident:
+            stripped_mob = re.sub(r"[\s\-().]+", "", raw_ident)
+            if re.match(r"^\+?\d{10,15}$", stripped_mob):
+                mob_candidate = stripped_mob
         lock_error: Optional[AccountLockedError] = None
         now_ts = int(time.time())
         with self._session() as conn:
             row = conn.execute(
                 """
-                SELECT id, email, first_name, last_name, password_hash,
+                SELECT id, email, mobile_no, first_name, last_name, password_hash,
                        failed_attempts, locked_until, is_approved, is_blocked,
                        totp_enabled, created_at
                 FROM users WHERE email = ?
                 """,
                 (clean_email,),
             ).fetchone()
+            if row is None and mob_candidate:
+                row = conn.execute(
+                    """
+                    SELECT id, email, mobile_no, first_name, last_name, password_hash,
+                           failed_attempts, locked_until, is_approved, is_blocked,
+                           totp_enabled, created_at
+                    FROM users WHERE mobile_no = ?
+                    """,
+                    (mob_candidate,),
+                ).fetchone()
+                if row is None and not mob_candidate.startswith("+") and len(mob_candidate) == 10:
+                    candidates = conn.execute(
+                        """
+                        SELECT id, email, mobile_no, first_name, last_name, password_hash,
+                               failed_attempts, locked_until, is_approved, is_blocked,
+                               totp_enabled, created_at
+                        FROM users WHERE mobile_no LIKE ?
+                        """,
+                        (f"%{mob_candidate}",),
+                    ).fetchall()
+                    matched = [c for c in candidates if str(c["mobile_no"]).endswith(mob_candidate)]
+                    if len(matched) == 1:
+                        row = matched[0]
             if row is None:
                 return None
 
@@ -837,7 +903,7 @@ class Database:
         with self._session() as conn:
             row = conn.execute(
                 """
-                SELECT id, email, first_name, last_name, security_question,
+                SELECT id, email, mobile_no, first_name, last_name, security_question,
                        is_approved, is_blocked, totp_enabled, last_seen_at,
                        allow_public_scan, max_ports_limit, daily_scan_limit,
                        last_login_at, login_count, created_at
@@ -913,13 +979,15 @@ class Database:
         last_name: str,
         security_question: Optional[str] = None,
         security_answer: Optional[str] = None,
+        mobile_no: Optional[str] = None,
     ) -> Optional[Dict[str, object]]:
-        """Update a logged-in user's name and optional security question/answer."""
+        """Update a logged-in user's name, optional mobile number, and security question/answer."""
         clean_first = (first_name or "").strip()[:60]
         clean_last = (last_name or "").strip()[:60]
         if not clean_first or not clean_last:
             raise ValueError("First name and last name are required.")
 
+        clean_mobile = self._normalize_mobile(mobile_no, required=False) if mobile_no is not None else None
         q_clean = (security_question or "").strip()[:160]
         a_clean = (security_answer or "").strip().lower()
         if a_clean and len(a_clean) < 2:
@@ -928,21 +996,24 @@ class Database:
             raise ValueError("Please select or enter a security question.")
 
         with self._session() as conn:
+            if clean_mobile:
+                conflict = conn.execute(
+                    "SELECT id FROM users WHERE mobile_no = ? AND id != ?",
+                    (clean_mobile, int(user_id)),
+                ).fetchone()
+                if conflict is not None:
+                    raise ValueError("Another account is already registered with this mobile number.")
+
+            fields = ["first_name = ?", "last_name = ?"]
+            vals: List[object] = [clean_first, clean_last]
+            if clean_mobile is not None:
+                fields.append("mobile_no = ?")
+                vals.append(clean_mobile)
             if q_clean and a_clean:
-                ans_hash = self._hash_passcode(a_clean)
-                cur = conn.execute(
-                    """
-                    UPDATE users
-                    SET first_name = ?, last_name = ?, security_question = ?, security_answer_hash = ?
-                    WHERE id = ?
-                    """,
-                    (clean_first, clean_last, q_clean, ans_hash, int(user_id)),
-                )
-            else:
-                cur = conn.execute(
-                    "UPDATE users SET first_name = ?, last_name = ? WHERE id = ?",
-                    (clean_first, clean_last, int(user_id)),
-                )
+                fields.extend(["security_question = ?", "security_answer_hash = ?"])
+                vals.extend([q_clean, self._hash_passcode(a_clean)])
+            vals.append(int(user_id))
+            cur = conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", tuple(vals))
             if cur.rowcount == 0:
                 return None
         return self.get_user(user_id)
@@ -1123,7 +1194,7 @@ class Database:
             users = []
             for r in conn.execute(
                 """
-                SELECT u.id, u.email, u.first_name, u.last_name, u.security_question,
+                SELECT u.id, u.email, u.mobile_no, u.first_name, u.last_name, u.security_question,
                        u.locked_until, u.is_approved, u.is_blocked, u.totp_enabled, u.last_seen_at,
                        u.allow_public_scan, u.max_ports_limit, u.daily_scan_limit,
                        u.last_login_at, u.login_count, u.created_at,

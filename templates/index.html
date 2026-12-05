@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetGuard Scanner — Network Port & Security Monitor</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='20') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='21') }}" />
 </head>
 <body data-admin-portal="{{ '1' if open_admin_portal else '0' }}">
   <!-- Launch / Start Screen -->
@@ -62,8 +62,8 @@
       <!-- Sign In Form -->
       <form id="login-form" class="stack-form auth-form">
         <div class="form-group">
-          <label for="login-email">Email Address</label>
-          <input id="login-email" type="text" placeholder="you@example.com" autocomplete="username" required />
+          <label for="login-email">Email Address or Mobile Number</label>
+          <input id="login-email" type="text" placeholder="you@example.com or +91 9876543210" autocomplete="username" required />
         </div>
         <div class="form-group">
           <label for="login-password">Password</label>
@@ -101,9 +101,15 @@
             <input id="reg-last-name" type="text" placeholder="e.g. Sharma" required />
           </div>
         </div>
-        <div class="form-group">
-          <label for="reg-email">Email Address</label>
-          <input id="reg-email" type="email" placeholder="you@example.com" autocomplete="email" required />
+        <div class="two-col">
+          <div class="form-group">
+            <label for="reg-email">Email Address</label>
+            <input id="reg-email" type="email" placeholder="you@example.com" autocomplete="email" required />
+          </div>
+          <div class="form-group">
+            <label for="reg-mobile">Mobile Number</label>
+            <input id="reg-mobile" type="tel" maxlength="20" placeholder="e.g. +91 9876543210" autocomplete="tel" required />
+          </div>
         </div>
         <div class="form-group">
           <label for="reg-password">Password (min 6 characters)</label>
@@ -946,6 +952,10 @@
                   <input id="profile-last-name" type="text" required />
                 </div>
               </div>
+              <div class="form-group">
+                <label for="profile-mobile">Mobile Number</label>
+                <input id="profile-mobile" type="tel" maxlength="20" placeholder="e.g. +91 9876543210" />
+              </div>
               <div class="two-col">
                 <div class="form-group">
                   <label for="profile-sec-question">Recovery Security Question</label>
@@ -1160,7 +1170,7 @@
           <div class="card-header">
             <h2>Registered User Accounts &amp; Moderation</h2>
             <div class="btn-row">
-              <input id="admin-user-search" type="search" class="admin-filter-input" placeholder="Search name or email..." />
+              <input id="admin-user-search" type="search" class="admin-filter-input" placeholder="Search name, email or mobile..." />
               <button type="button" id="refresh-admin-btn" class="btn btn-sm btn-secondary">Refresh Data</button>
             </div>
           </div>
@@ -1171,6 +1181,7 @@
                   <th>ID</th>
                   <th>Status &amp; Online</th>
                   <th>Full Name</th>
+                  <th>Mobile No.</th>
                   <th>Email &amp; 2FA</th>
                   <th>Quota / Policy</th>
                   <th>Scans &amp; Last Target</th>
@@ -1180,7 +1191,7 @@
                 </tr>
               </thead>
               <tbody id="admin-users-tbody">
-                <tr><td colspan="9" class="empty-cell">No registered users yet.</td></tr>
+                <tr><td colspan="10" class="empty-cell">No registered users yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1521,6 +1532,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='20') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='21') }}"></script>
 </body>
 </html>
