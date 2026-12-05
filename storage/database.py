@@ -102,6 +102,7 @@ class _PgConnection:
 
     def __init__(self, raw_conn) -> None:
         self._raw = raw_conn
+        self.last_used = time.monotonic()
 
     def __enter__(self):
         return self
@@ -213,6 +214,14 @@ class Database:
                 if getattr(conn._raw, "broken", False):
                     conn.close()
                     continue
+                if time.monotonic() - getattr(conn, "last_used", 0.0) > 25.0:
+                    conn._raw.execute("SELECT 1")
+                    if not getattr(conn._raw, "autocommit", False):
+                        try:
+                            conn._raw.rollback()
+                        except Exception:
+                            pass
+                    conn.last_used = time.monotonic()
                 return conn
             except Exception:
                 try:
@@ -238,6 +247,7 @@ class Database:
     def _release_pg_conn(self, conn: _PgConnection, keep: bool = True) -> None:
         if keep and self._pg_pool is not None and not getattr(conn._raw, "closed", False) and not getattr(conn._raw, "broken", False):
             try:
+                conn.last_used = time.monotonic()
                 self._pg_pool.put_nowait(conn)
                 return
             except queue.Full:

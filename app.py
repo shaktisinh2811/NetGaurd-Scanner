@@ -1465,38 +1465,118 @@ def create_app(
 
     return app
 
-application = create_app()
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
-    host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
-    if os.environ.get("NETGUARD_OPEN_BROWSER", "").strip() == "1":
-        import sys
-        import threading
-        import time as _time
-        import webbrowser
+def _is_netguard_running(target_host: str, port: int) -> bool:
+    """Return True only if an active NetGuard HTTP server responds on target_host:port."""
+    try:
+        with urllib.request.urlopen(f"http://{target_host}:{port}/api/auth/status", timeout=1.5) as resp:
+            if resp.status != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            return isinstance(payload, dict) and "has_admin" in payload
+    except Exception:
+        return False
 
-        target_host = "127.0.0.1" if host in ("0.0.0.0", "127.0.0.1") else host
-        open_path = os.environ.get("NETGUARD_OPEN_PATH", "/").strip() or "/"
-        if not open_path.startswith("/"):
-            open_path = "/" + open_path
-        target_url = f"http://{target_host}:{port}{open_path}"
 
+def _can_bind_port(bind_host: str, port: int) -> bool:
+    """Return True if bind_host:port can be bound cleanly on this machine."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind((bind_host, port))
+        return True
+    except OSError:
+        return False
+    finally:
         try:
-            with socket.create_connection((target_host, port), timeout=0.5):
-                webbrowser.open(target_url)
-                sys.exit(0)
+            probe.close()
         except OSError:
             pass
 
+
+def _pick_available_port(bind_host: str, preferred_port: int) -> int:
+    """Pick preferred_port if free, or find the next open local port."""
+    for candidate in range(preferred_port, preferred_port + 20):
+        if _can_bind_port(bind_host, candidate):
+            return candidate
+    return preferred_port
+
+
+def _open_browser_url(url: str) -> bool:
+    """Open URL in the default browser with Windows os.startfile fallback."""
+    import webbrowser
+
+    try:
+        if webbrowser.open(url, new=2):
+            return True
+    except Exception:
+        pass
+    if os.name == "nt" and hasattr(os, "startfile"):
+        try:
+            os.startfile(url)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+if __name__ != "__main__":
+    application = create_app()
+
+if __name__ == "__main__":
+    import sys
+    import threading
+    import time as _time
+
+    port = int(os.environ.get("PORT", "5000"))
+    host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
+    target_host = "127.0.0.1" if host in ("0.0.0.0", "127.0.0.1") else host
+    open_browser = os.environ.get("NETGUARD_OPEN_BROWSER", "").strip() == "1"
+    open_path = os.environ.get("NETGUARD_OPEN_PATH", "/").strip() or "/"
+    if not open_path.startswith("/"):
+        open_path = "/" + open_path
+
+    if open_browser and _is_netguard_running(target_host, port):
+        target_url = f"http://{target_host}:{port}{open_path}"
+        print(f"NetGuard is already running at {target_url}. Opening browser...", flush=True)
+        _open_browser_url(target_url)
+        _time.sleep(1.0)
+        sys.exit(0)
+
+    if "PORT" not in os.environ and not _can_bind_port(host, port):
+        alt_port = _pick_available_port(host, port + 1)
+        if alt_port != port:
+            print(f"Port {port} is busy/unavailable; using port {alt_port} instead.", flush=True)
+            port = alt_port
+
+    target_url = f"http://{target_host}:{port}{open_path}"
+    print(f"Initializing NetGuard on http://{target_host}:{port} ...", flush=True)
+    try:
+        application = create_app()
+    except Exception as exc:
+        logger = _configure_logging()
+        logger.exception("Failed to initialize NetGuard: %s", exc)
+        print(f"\n[ERROR] NetGuard failed to initialize: {exc}", flush=True)
+        print("Check your .env DATABASE_URL / network connection or logs/scanner.log.", flush=True)
+        sys.exit(1)
+
+    if open_browser:
+
         def _open_when_ready() -> None:
             for _ in range(240):
-                try:
-                    with socket.create_connection((target_host, port), timeout=0.5):
-                        webbrowser.open(target_url)
-                        return
-                except OSError:
-                    _time.sleep(0.25)
+                if _is_netguard_running(target_host, port):
+                    if _open_browser_url(target_url):
+                        print(f"Browser opened: {target_url}", flush=True)
+                    else:
+                        print(f"Open manually in browser: {target_url}", flush=True)
+                    return
+                _time.sleep(0.25)
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
-    application.run(host=host, port=port, debug=False)
+
+    try:
+        application.run(host=host, port=port, debug=False)
+    except Exception as exc:
+        logger = _configure_logging()
+        logger.exception("Web server stopped with error: %s", exc)
+        print(f"\n[ERROR] NetGuard server failed to start on {host}:{port}: {exc}", flush=True)
+        sys.exit(1)
