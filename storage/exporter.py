@@ -358,7 +358,7 @@ def export_admin_audit_csv(overview: Dict[str, object]) -> Tuple[bytes, str, str
         summary.get("total_scans", 0),
     ])
     w.writerow([])
-    w.writerow(["USERS", "ID", "Name", "Email", "Mobile No", "Approved", "Blocked", "2FA", "Scans", "Last Target", "Logins", "Last Seen"])
+    w.writerow(["USERS", "ID", "Name", "Email", "Mobile No", "Login IPv4", "Approved", "Blocked", "2FA", "Scans", "Last Target", "Logins", "Last Seen"])
     for u in overview.get("users", []):
         w.writerow([
             "USER",
@@ -366,6 +366,7 @@ def export_admin_audit_csv(overview: Dict[str, object]) -> Tuple[bytes, str, str
             f"{u.get('first_name', '')} {u.get('last_name', '')}".strip(),
             u.get("email", ""),
             u.get("mobile_no") or "",
+            u.get("last_ip") or "",
             u.get("is_approved", True),
             u.get("is_blocked", False),
             u.get("totp_enabled", False),
@@ -452,7 +453,7 @@ def export_admin_audit_pdf(overview: Dict[str, object]) -> Tuple[bytes, str, str
 
     user_lines = [
         f"#{u.get('id')} {u.get('first_name')} {u.get('last_name')} <{u.get('email')}> "
-        f"Mob={u.get('mobile_no') or '-'} | "
+        f"Mob={u.get('mobile_no') or '-'} IP={u.get('last_ip') or '-'} | "
         f"Approved={bool(u.get('is_approved', True))} Blocked={bool(u.get('is_blocked', False))} "
         f"Scans={u.get('scan_count', 0)} Logins={u.get('login_count', 0)}"
         for u in overview.get("users", [])

@@ -1282,6 +1282,36 @@ class TestAppIntegration(unittest.TestCase):
         csv_body = self.client.get("/api/admin/export/csv").data.decode("utf-8")
         self.assertIn("+919988776655", csv_body)
 
+    def test_user_login_ipv4_normalization_and_admin_visibility(self):
+        """Logged-in user's IPv4 address (even IPv4-mapped IPv6 or proxy chain) shows on user row in Super Admin."""
+        self.assertEqual(self.client.post("/api/admin/setup", json={"username": "adm_ip4", "password": "AdmIp4Pass1!"}).status_code, 201)
+
+        # Register via ::1 -> stored as clean IPv4 127.0.0.1
+        reg = self.client.post(
+            "/api/auth/register",
+            headers={"X-Forwarded-For": "::1"},
+            json={"first_name": "Ip", "last_name": "User", "email": "ip4@example.com", "mobile_no": "9123456789", "password": "IpUser1!"},
+        )
+        self.assertEqual(reg.status_code, 201)
+        self.assertEqual(reg.get_json()["user"]["last_ip"], "127.0.0.1")
+
+        # Login from IPv4-mapped IPv6 proxy chain -> extracts clean IPv4 203.0.113.88
+        login = self.client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "::ffff:203.0.113.88, 10.0.0.5"},
+            json={"email": "ip4@example.com", "password": "IpUser1!"},
+        )
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(login.get_json()["user"]["last_ip"], "203.0.113.88")
+        self.client.post("/api/auth/logout")
+
+        # Super Admin sees last_ip on the user record & CSV export
+        self.assertEqual(self.client.post("/api/admin/login", json={"username": "adm_ip4", "password": "AdmIp4Pass1!"}).status_code, 200)
+        ov = self.client.get("/api/admin/overview").get_json()
+        self.assertEqual(ov["users"][0]["last_ip"], "203.0.113.88")
+        self.assertIn("203.0.113.88", [v["visitor_ip"] for v in ov["visits"]])
+        self.assertIn("203.0.113.88", self.client.get("/api/admin/export/csv").data.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

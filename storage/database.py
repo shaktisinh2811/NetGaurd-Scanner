@@ -283,9 +283,10 @@ class Database:
                         "(table_name = 'guest_requests' AND column_name = 'request_token') OR "
                         "(table_name = 'users' AND column_name = 'daily_scan_limit') OR "
                         "(table_name = 'users' AND column_name = 'mobile_no') OR "
+                        "(table_name = 'users' AND column_name = 'last_ip') OR "
                         "(table_name = 'settings' AND column_name = 'key'))"
                     ).fetchone()
-                    if chk and int(chk["mig_ok"] or 0) == 4:
+                    if chk and int(chk["mig_ok"] or 0) == 5:
                         return
                 conn.execute("SELECT pg_advisory_xact_lock(728194)")
             conn.execute("PRAGMA journal_mode=WAL")
@@ -379,6 +380,7 @@ class Database:
                     max_ports_limit INTEGER NOT NULL DEFAULT 0,
                     daily_scan_limit INTEGER NOT NULL DEFAULT 0,
                     last_login_at TEXT,
+                    last_ip TEXT NOT NULL DEFAULT '',
                     login_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
@@ -495,6 +497,8 @@ class Database:
                 conn.execute("ALTER TABLE users ADD COLUMN daily_scan_limit INTEGER NOT NULL DEFAULT 0")
             if "mobile_no" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN mobile_no TEXT NOT NULL DEFAULT ''")
+            if "last_ip" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN last_ip TEXT NOT NULL DEFAULT ''")
 
             conn.executemany(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
@@ -548,7 +552,7 @@ class Database:
                     SELECT id, email, mobile_no, first_name, last_name, security_question,
                            is_approved, is_blocked, totp_enabled, last_seen_at,
                            allow_public_scan, max_ports_limit, daily_scan_limit,
-                           last_login_at, login_count, created_at
+                           last_login_at, last_ip, login_count, created_at
                     FROM users WHERE id = ?
                     """,
                     (int(user_id),),
@@ -715,6 +719,7 @@ class Database:
         security_question: str = "",
         security_answer: str = "",
         mobile_no: str = "",
+        last_ip: str = "",
     ) -> Dict[str, object]:
         """Validate and create a new user account with salted PBKDF2 password hash."""
         clean_email = (email or "").strip().lower()
@@ -758,16 +763,27 @@ class Database:
                 """
                 INSERT INTO users (
                     email, mobile_no, first_name, last_name, password_hash,
-                    security_question, security_answer_hash, is_approved, created_at
+                    security_question, security_answer_hash, is_approved, last_ip, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_email, clean_mobile, clean_first[:60], clean_last[:60], pw_hash, clean_question, ans_hash, approved_val, now),
+                (
+                    clean_email,
+                    clean_mobile,
+                    clean_first[:60],
+                    clean_last[:60],
+                    pw_hash,
+                    clean_question,
+                    ans_hash,
+                    approved_val,
+                    str(last_ip or "")[:64],
+                    now,
+                ),
             )
             user_id = int(cur.lastrowid)
         return self.get_user(user_id)
 
-    def authenticate_user(self, email_or_mobile: str, password: str) -> Optional[Dict[str, object]]:
+    def authenticate_user(self, email_or_mobile: str, password: str, visitor_ip: str = "") -> Optional[Dict[str, object]]:
         """Verify email or mobile number and password with brute-force lockout, returning safe user dict on match."""
         raw_ident = (email_or_mobile or "").strip()
         if not raw_ident or not password:
@@ -850,39 +866,70 @@ class Database:
                 # If 2FA is enabled, wait until TOTP verification before counting login
                 if not int(row["totp_enabled"] or 0):
                     now_iso = datetime.now(timezone.utc).isoformat()
-                    conn.execute(
-                        """
-                        UPDATE users
-                        SET last_login_at = ?, last_seen_at = ?, login_count = login_count + 1,
-                            failed_attempts = 0, locked_until = 0
-                        WHERE id = ?
-                        """,
-                        (now_iso, now_iso, row["id"]),
-                    )
+                    clean_ip = str(visitor_ip or "")[:64]
+                    if clean_ip:
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET last_login_at = ?, last_seen_at = ?, last_ip = ?,
+                                login_count = login_count + 1, failed_attempts = 0, locked_until = 0
+                            WHERE id = ?
+                            """,
+                            (now_iso, now_iso, clean_ip, row["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET last_login_at = ?, last_seen_at = ?, login_count = login_count + 1,
+                                failed_attempts = 0, locked_until = 0
+                            WHERE id = ?
+                            """,
+                            (now_iso, now_iso, row["id"]),
+                        )
         if lock_error is not None:
             raise lock_error
         return self.get_user(row["id"])
 
-    def complete_user_2fa_login(self, user_id: int) -> Optional[Dict[str, object]]:
+    def complete_user_2fa_login(self, user_id: int, visitor_ip: str = "") -> Optional[Dict[str, object]]:
         """Record successful login timestamps after 2FA code verification."""
         now_iso = datetime.now(timezone.utc).isoformat()
+        clean_ip = str(visitor_ip or "")[:64]
         with self._session() as conn:
-            conn.execute(
-                """
-                UPDATE users
-                SET last_login_at = ?, last_seen_at = ?, login_count = login_count + 1,
-                    failed_attempts = 0, locked_until = 0
-                WHERE id = ?
-                """,
-                (now_iso, now_iso, int(user_id)),
-            )
+            if clean_ip:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET last_login_at = ?, last_seen_at = ?, last_ip = ?,
+                        login_count = login_count + 1, failed_attempts = 0, locked_until = 0
+                    WHERE id = ?
+                    """,
+                    (now_iso, now_iso, clean_ip, int(user_id)),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET last_login_at = ?, last_seen_at = ?, login_count = login_count + 1,
+                        failed_attempts = 0, locked_until = 0
+                    WHERE id = ?
+                    """,
+                    (now_iso, now_iso, int(user_id)),
+                )
         return self.get_user(user_id)
 
-    def touch_user_seen(self, user_id: int) -> None:
-        """Update last_seen_at timestamp for live online status."""
+    def touch_user_seen(self, user_id: int, visitor_ip: str = "") -> None:
+        """Update last_seen_at timestamp (and optional IP) for live online status."""
         now_iso = datetime.now(timezone.utc).isoformat()
+        clean_ip = str(visitor_ip or "")[:64]
         with self._session() as conn:
-            conn.execute("UPDATE users SET last_seen_at = ? WHERE id = ?", (now_iso, int(user_id)))
+            if clean_ip:
+                conn.execute(
+                    "UPDATE users SET last_seen_at = ?, last_ip = ? WHERE id = ?",
+                    (now_iso, clean_ip, int(user_id)),
+                )
+            else:
+                conn.execute("UPDATE users SET last_seen_at = ? WHERE id = ?", (now_iso, int(user_id)))
 
     @staticmethod
     def _is_online(last_seen_at: Optional[str]) -> bool:
@@ -906,7 +953,7 @@ class Database:
                 SELECT id, email, mobile_no, first_name, last_name, security_question,
                        is_approved, is_blocked, totp_enabled, last_seen_at,
                        allow_public_scan, max_ports_limit, daily_scan_limit,
-                       last_login_at, login_count, created_at
+                       last_login_at, last_ip, login_count, created_at
                 FROM users WHERE id = ?
                 """,
                 (int(user_id),),
@@ -1198,6 +1245,11 @@ class Database:
                        u.locked_until, u.is_approved, u.is_blocked, u.totp_enabled, u.last_seen_at,
                        u.allow_public_scan, u.max_ports_limit, u.daily_scan_limit,
                        u.last_login_at, u.login_count, u.created_at,
+                       COALESCE(
+                           NULLIF(u.last_ip, ''),
+                           (SELECT v.visitor_ip FROM visit_logs v WHERE v.user_email = u.email ORDER BY v.id DESC LIMIT 1),
+                           ''
+                       ) AS last_ip,
                        (SELECT COUNT(*) FROM scans s WHERE s.user_id = u.id) AS scan_count,
                        (SELECT s.target_ip FROM scans s WHERE s.user_id = u.id ORDER BY s.id DESC LIMIT 1) AS last_scan_target
                 FROM users u ORDER BY u.id DESC

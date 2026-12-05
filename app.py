@@ -1,5 +1,6 @@
 """Flask web application and REST API for the Network Port Scanner Tool."""
 
+import ipaddress
 import json
 import logging
 import os
@@ -178,15 +179,32 @@ def create_app(
                 session.pop("user_id", None)
                 session.pop("authenticated", None)
                 return jsonify({"error": "Your account is pending Super Admin approval."}), 403
-            db.touch_user_seen(int(user["id"]))
+            db.touch_user_seen(int(user["id"]), visitor_ip=vip)
 
         if bool(settings.get("auth_enabled", False)) and not session.get("authenticated", False):
             return jsonify({"error": "Authentication required. Please unlock NetGuard with your passcode."}), 401
         return None
 
     def _visitor_ip() -> str:
-        fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        return fwd or request.remote_addr or "unknown"
+        raw_parts = [p.strip() for p in request.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
+        if request.remote_addr:
+            raw_parts.append(str(request.remote_addr).strip())
+        normalized: list[str] = []
+        for cand in raw_parts:
+            if cand == "::1":
+                normalized.append("127.0.0.1")
+            elif cand.lower().startswith("::ffff:"):
+                normalized.append(cand[7:])
+            else:
+                normalized.append(cand)
+        for item in normalized:
+            try:
+                addr = ipaddress.ip_address(item)
+                if addr.version == 4:
+                    return str(addr)
+            except ValueError:
+                continue
+        return normalized[0] if normalized else "unknown"
 
     def _current_actor() -> str:
         user = db.get_user(session.get("user_id"))
@@ -308,6 +326,7 @@ def create_app(
                 security_question=str(data.get("security_question", "")),
                 security_answer=str(data.get("security_answer", "")),
                 mobile_no=str(data.get("mobile_no", "")),
+                last_ip=_visitor_ip(),
             )
             pending = not bool(user.get("is_approved", True))
             mob_txt = f" · Mob: {user['mobile_no']}" if user.get("mobile_no") else ""
@@ -351,7 +370,7 @@ def create_app(
                 return jsonify({"error": str(settings.get("maintenance_message") or "NetGuard is under maintenance.")}), 503
 
             try:
-                user = db.authenticate_user(email, password)
+                user = db.authenticate_user(email, password, visitor_ip=_visitor_ip())
             except AccountLockedError as exc:
                 db.add_log("WARN", "USER_LOCKED", f"Brute-force lockout triggered for '{email}'")
                 _log_visit("USER_LOCKED", user_email=email, details=str(exc))
@@ -371,7 +390,7 @@ def create_app(
                 if not db.verify_user_totp(int(user["id"]), otp_code):
                     _log_visit("AUTH_FAILED", user_email=str(user["email"]), details="Invalid 2FA authenticator code")
                     return jsonify({"error": "Invalid 2FA authenticator code."}), 401
-                user = db.complete_user_2fa_login(int(user["id"]))
+                user = db.complete_user_2fa_login(int(user["id"]), visitor_ip=_visitor_ip())
 
             session.permanent = remember
             session.pop("is_super_admin", None)
@@ -482,7 +501,7 @@ def create_app(
     def api_auth_heartbeat():
         uid = session.get("user_id")
         if uid:
-            db.touch_user_seen(int(uid))
+            db.touch_user_seen(int(uid), visitor_ip=_visitor_ip())
         return jsonify({"ok": True})
 
     @app.route("/api/auth/forgot/question", methods=["POST"])

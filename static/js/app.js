@@ -1280,10 +1280,10 @@ function renderAdminTables() {
   const uBody = document.getElementById("admin-users-tbody");
   const users = (data.users || []).filter((u) => {
     if (!searchQ) return true;
-    return `${u.first_name} ${u.last_name} ${u.email} ${u.mobile_no || ""}`.toLowerCase().includes(searchQ);
+    return `${u.first_name} ${u.last_name} ${u.email} ${u.mobile_no || ""} ${u.last_ip || ""}`.toLowerCase().includes(searchQ);
   });
   if (users.length === 0) {
-    uBody.innerHTML = '<tr><td colspan="10" class="empty-cell">No matching registered users found.</td></tr>';
+    uBody.innerHTML = '<tr><td colspan="11" class="empty-cell">No matching registered users found.</td></tr>';
   } else {
     uBody.innerHTML = users
       .map((u) => {
@@ -1311,6 +1311,7 @@ function renderAdminTables() {
             <div class="mono">${escapeHtml(u.email)}</div>
             <small class="muted">${u.totp_enabled ? "2FA Enabled" : "2FA Off"}</small>
           </td>
+          <td class="mono">${escapeHtml(u.last_ip || "—")}</td>
           <td><span class="badge badge-info">${escapeHtml(quotaBits)}</span></td>
           <td>
             <span class="badge badge-info">${u.scan_count || 0}</span>
@@ -1526,8 +1527,27 @@ function renderAdminTables() {
   }
 }
 
-async function loadAdminPanel() {
-  if (!state.isSuperAdmin) return;
+async function loadAdminPanel(options = {}) {
+  const isManual = Boolean(options && options.manual);
+  const refreshBtn = document.getElementById("refresh-admin-btn");
+  if (!state.isSuperAdmin) {
+    try {
+      const st = await api("/api/admin/status");
+      if (st.is_super_admin) {
+        state.isSuperAdmin = true;
+        state.adminUsername = st.admin_username || state.adminUsername;
+      } else {
+        if (isManual) showToast("Super Admin session expired — please sign in again.", "error");
+        return;
+      }
+    } catch (_) {
+      return;
+    }
+  }
+  if (isManual && refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Refreshing...";
+  }
   try {
     const data = await api("/api/admin/overview");
     state.adminCache = data;
@@ -1571,8 +1591,16 @@ async function loadAdminPanel() {
     }
 
     renderAdminTables();
+    if (isManual) {
+      showToast("Super Admin data refreshed!", "success");
+    }
   } catch (err) {
     showToast(err.message, "error");
+  } finally {
+    if (isManual && refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "Refresh Data";
+    }
   }
 }
 
@@ -2398,7 +2426,7 @@ function initEvents() {
   document.getElementById("admin-reset-close-btn").addEventListener("click", closeAdminResetModal);
   document.getElementById("admin-reset-cancel-btn").addEventListener("click", closeAdminResetModal);
 
-  document.getElementById("refresh-admin-btn").addEventListener("click", loadAdminPanel);
+  document.getElementById("refresh-admin-btn").addEventListener("click", () => loadAdminPanel({ manual: true }));
   document.getElementById("clear-admin-visits-btn").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
